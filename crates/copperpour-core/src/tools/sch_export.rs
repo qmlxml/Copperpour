@@ -686,11 +686,16 @@ async fn hierarchy_netlist_summary(
             sch_path.display()
         )));
     }
-    let copied = sheet_hierarchy(sch_path).and_then(|hierarchy| {
-        let root = copy_hierarchy(sch_path, &hierarchy, &staging.path().join("project"))?;
-        Ok((root, hierarchy.missing))
-    });
-    let (copied_root, missing) = match copied {
+    // The walk reads and parses every sheet, so it runs off the async workers.
+    let into = staging.path().join("project");
+    let root = sch_path.to_path_buf();
+    let copied = tokio::task::spawn_blocking(move || {
+        let hierarchy = sheet_hierarchy(&root)?;
+        let copied_root = copy_hierarchy(&root, &hierarchy, &into)?;
+        Ok::<_, anyhow::Error>((copied_root, hierarchy))
+    })
+    .await?;
+    let (copied_root, hierarchy) = match copied {
         Ok(copied) => copied,
         Err(error) => {
             return Ok(CallToolResult::error(format!(
@@ -711,13 +716,23 @@ async fn hierarchy_netlist_summary(
             "KiCad netlist export failed: {error:#}"
         )));
     }
-    let source = std::fs::read_to_string(&netlist)?;
+    let source = match std::fs::read_to_string(&netlist) {
+        Ok(source) => source,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "kicad-cli reported success but its netlist {} could not be read: {error}",
+                netlist.display()
+            )))
+        }
+    };
     let mut summary = summarize_exported_netlist(&source)?;
     // kicad-cli exports a hierarchy with a missing child sheet with exit 0
     // and no message, and treats a child file it is given as a root (both
     // measured on kicad-cli 10.0.7 in the merge review, plan step 6), so the
-    // summary says when either applies.
-    let missing: Vec<String> = missing
+    // summary says when either applies. A sheet the walk could not read, or
+    // whose file name it could not resolve, may hide sheets below it.
+    let missing: Vec<String> = hierarchy
+        .missing
         .iter()
         .map(|path| path.display().to_string())
         .collect();
@@ -728,6 +743,23 @@ async fn hierarchy_netlist_summary(
             "detail": "These sheet files are referenced but do not exist, so their parts and \
                        nets are not in this summary.",
             "items": missing,
+        }));
+    }
+    if !hierarchy.unread.is_empty() {
+        warnings.push(json!({
+            "code": "sheet_files_unread",
+            "detail": "These sheet files could not be read as schematics, so the sheets they \
+                       contain could not be listed and may be missing from this summary.",
+            "items": hierarchy.unread,
+        }));
+    }
+    if !hierarchy.unresolved.is_empty() {
+        warnings.push(json!({
+            "code": "sheet_file_names_unresolved",
+            "detail": "These sheet file names could not be resolved the way KiCad resolves \
+                       them, so their sheets were not copied and may be missing from this \
+                       summary.",
+            "items": hierarchy.unresolved,
         }));
     }
     if let Some(root) = project_root_schematic(sch_path) {
@@ -764,6 +796,12 @@ struct SheetHierarchy {
     /// Referenced sheet files that do not exist. kicad-cli leaves them out
     /// without a message (measured on kicad-cli 10.0.7).
     missing: Vec<PathBuf>,
+    /// Sheet files that exist but could not be read or parsed, with the
+    /// reason; the sheets they name are unknown.
+    unread: Vec<String>,
+    /// Sheet file names the walk cannot resolve as KiCad would, with the
+    /// sheet that names them; not followed and not copied.
+    unresolved: Vec<String>,
 }
 
 /// More sheet files than any real design has. A symbolic link that names its
@@ -772,13 +810,35 @@ struct SheetHierarchy {
 /// no such limit applies.
 const MAX_SHEET_FILES: usize = 10_000;
 
+/// Larger than any real sheet file; a larger one is reported, not read.
+const MAX_SHEET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Total read by one walk, which bounds its time as well as its memory.
+const MAX_WALK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Larger than any real project file.
+const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     let root = written_absolute(root)?;
     let project_file = root.with_extension("kicad_pro");
-    let project: serde_json::Value = std::fs::read_to_string(&project_file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    // Checked before reading: a FIFO would block the read, and a link to a
+    // device would fill memory.
+    let project: serde_json::Value = match std::fs::metadata(&project_file) {
+        Err(_) => serde_json::Value::Null,
+        Ok(metadata) if !metadata.is_file() => anyhow::bail!(
+            "the project file {} is not a regular file",
+            project_file.display()
+        ),
+        Ok(metadata) if metadata.len() > MAX_PROJECT_FILE_BYTES => anyhow::bail!(
+            "the project file {} is larger than {MAX_PROJECT_FILE_BYTES} bytes",
+            project_file.display()
+        ),
+        Ok(_) => std::fs::read_to_string(&project_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
+    };
     let mut variables = std::collections::HashMap::new();
     if let Some(table) = project["text_variables"].as_object() {
         for (name, value) in table {
@@ -792,6 +852,12 @@ fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     }
     let project_dir = root.parent().unwrap_or_else(|| Path::new("/"));
 
+    let mut hierarchy = SheetHierarchy {
+        copied: Vec::new(),
+        missing: Vec::new(),
+        unread: Vec::new(),
+        unresolved: Vec::new(),
+    };
     // (file, copied): a file is copied unless an absolute path led to it.
     let mut queue = vec![(root.clone(), true)];
     let declared: Vec<&str> = project["schematic"]["top_level_sheets"]
@@ -808,20 +874,23 @@ fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
         .any(|file| crate::tools::same_schematic_document(&project_dir.join(file), &root));
     if declared.len() > 1 && named {
         for file in declared.iter().rev() {
-            queue.push((
-                written_absolute(&project_dir.join(file))?,
-                !Path::new(file).is_absolute(),
-            ));
+            match sheet_reference(file, project_dir) {
+                Ok((path, absolute)) => queue.push((path, !absolute)),
+                Err(reason) => hierarchy.unresolved.push(format!(
+                    "{file} (top-level sheet in {}): {reason}",
+                    project_file.display()
+                )),
+            }
         }
     }
 
-    let mut hierarchy = SheetHierarchy {
-        copied: Vec::new(),
-        missing: Vec::new(),
-    };
+    // Keyed on the copy flag too: a file first reached through an absolute
+    // path, and so not copied, must still be copied when a relative path
+    // reaches it as well.
     let mut seen = std::collections::HashSet::new();
+    let mut bytes_read = 0u64;
     while let Some((file, copied)) = queue.pop() {
-        if !seen.insert(file.clone()) {
+        if !seen.insert((file.clone(), copied)) {
             continue;
         }
         if seen.len() > MAX_SHEET_FILES {
@@ -831,23 +900,67 @@ fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
                 root.display()
             );
         }
-        if !file.is_file() {
-            hierarchy.missing.push(file);
+        let metadata = match std::fs::metadata(&file) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                hierarchy.missing.push(file);
+                continue;
+            }
+        };
+        if metadata.len() > MAX_SHEET_BYTES {
+            hierarchy.unread.push(format!(
+                "{}: larger than {MAX_SHEET_BYTES} bytes",
+                file.display()
+            ));
             continue;
         }
+        bytes_read += metadata.len();
+        if bytes_read > MAX_WALK_BYTES {
+            anyhow::bail!(
+                "the sheet files reachable from {} hold more than {MAX_WALK_BYTES} bytes",
+                root.display()
+            );
+        }
+        // Read directly rather than through `read_schematic`, whose shared
+        // lock lives in Copperpour's state folder: a failure there would
+        // drop every sheet below this one.
+        let text = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                hierarchy
+                    .unread
+                    .push(format!("{}: {error}", file.display()));
+                continue;
+            }
+        };
+        // A sheet that does not parse is still copied, so kicad-cli meets the
+        // same file, but the sheets it names cannot be listed.
         if copied {
             hierarchy.copied.push(file.clone());
         }
-        // A sheet that does not parse is still copied, so kicad-cli meets the
-        // same file, but its sheets cannot be listed.
-        let Ok((_, tree)) = read_schematic(&file) else {
-            continue;
+        let tree = match std::str::from_utf8(&text)
+            .map_err(|error| error.to_string())
+            .and_then(|text| parse_sexp(text).map_err(|error| error.to_string()))
+        {
+            Ok(tree) => tree,
+            Err(error) => {
+                hierarchy.unread.push(format!(
+                    "{}: not a readable schematic: {error}",
+                    file.display()
+                ));
+                continue;
+            }
         };
         let dir = file.parent().unwrap_or_else(|| Path::new("/"));
-        for child in copperpour_sexp::schematic::sheet_files(&tree) {
-            let child = expand_text_variables(child, &variables);
-            let absolute = Path::new(&child).is_absolute();
-            queue.push((written_absolute(&dir.join(&child))?, copied && !absolute));
+        for name in copperpour_sexp::schematic::sheet_files(&tree) {
+            let resolved = expand_text_variables(name, &variables)
+                .and_then(|expanded| sheet_reference(&expanded, dir));
+            match resolved {
+                Ok((path, absolute)) => queue.push((path, copied && !absolute)),
+                Err(reason) => hierarchy
+                    .unresolved
+                    .push(format!("{name} (in {}): {reason}", file.display())),
+            }
         }
     }
     hierarchy.missing.sort();
@@ -855,28 +968,66 @@ fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     Ok(hierarchy)
 }
 
-/// `${NAME}` replaced by its value from `variables`; an unknown name is left
-/// as written, as KiCad leaves it.
+/// A sheet file name resolved against `dir`, and whether it was absolute.
+/// A Windows name with a drive but no root (`D:file`), or a root but no
+/// drive (`\file`), is refused: in the copy it would resolve against the
+/// temporary folder's drive or current folder, not the project's.
+fn sheet_reference(name: &str, dir: &Path) -> Result<(PathBuf, bool), String> {
+    let path = Path::new(name);
+    let prefixed = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    if !path.is_absolute() && (path.has_root() || prefixed) {
+        return Err(
+            "names a drive without its root folder, or a root folder without its \
+                    drive, which the copy cannot reproduce"
+                .to_string(),
+        );
+    }
+    let resolved = written_absolute(&dir.join(path)).map_err(|error| error.to_string())?;
+    Ok((resolved, path.is_absolute()))
+}
+
+/// `${NAME}` replaced by its value from `variables`, the plain form of
+/// KiCad's `ExpandTextVars`. An unknown name is left as written, as KiCad
+/// leaves it. Anything this does not reproduce is refused rather than
+/// guessed: an escape (`\${`), an expression (`@{`), a nested or unclosed
+/// `${`, or a value that itself holds a variable.
 fn expand_text_variables(
     text: &str,
     variables: &std::collections::HashMap<String, String>,
-) -> String {
+) -> Result<String, String> {
+    let unsupported = || {
+        Err(
+            "uses text-variable syntax beyond a plain ${NAME}, which this check does not \
+             resolve"
+                .to_string(),
+        )
+    };
+    if text.contains("\\${") || text.contains("\\@{") || text.contains("@{") {
+        return unsupported();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
         let Some(length) = rest[start + 2..].find('}') else {
-            break;
+            return unsupported();
         };
         let name = &rest[start + 2..start + 2 + length];
+        if name.is_empty() || name.contains(['$', '{']) {
+            return unsupported();
+        }
         out.push_str(&rest[..start]);
         match variables.get(name) {
+            Some(value) if value.contains("${") || value.contains("@{") => return unsupported(),
             Some(value) => out.push_str(value),
             None => out.push_str(&rest[start..start + 3 + length]),
         }
         rest = &rest[start + 3 + length..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Copy the files of `hierarchy` (whose root is `root`) into `into`, and
@@ -1927,6 +2078,128 @@ mod netlist_summary_tests {
         assert_eq!(hierarchy.missing.len(), 1);
     }
 
+    /// A file first reached through an absolute path is not copied; when a
+    /// relative path reaches it as well, the copy needs it there. The walk
+    /// takes the later reference first, so the absolute one is listed last.
+    #[test]
+    fn a_sheet_named_both_ways_is_still_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        let absolute = project.join("sub/a.kicad_sch");
+        std::fs::write(&absolute, sheets(&[])).unwrap();
+        std::fs::write(
+            project.join("top.kicad_sch"),
+            sheets(&["sub/a.kicad_sch", &absolute.to_string_lossy()]),
+        )
+        .unwrap();
+        let hierarchy = sheet_hierarchy(&project.join("top.kicad_sch")).unwrap();
+        assert!(
+            hierarchy.copied.contains(&absolute),
+            "{:?}",
+            hierarchy.copied
+        );
+    }
+
+    /// A sheet that cannot be parsed is copied, so kicad-cli meets the same
+    /// file, and reported, because the sheets it names are unknown.
+    #[test]
+    fn a_sheet_that_does_not_parse_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("top.kicad_sch"), sheets(&["a.kicad_sch"])).unwrap();
+        std::fs::write(project.join("a.kicad_sch"), b"(kicad_sch \xff\xfe").unwrap();
+        let hierarchy = sheet_hierarchy(&project.join("top.kicad_sch")).unwrap();
+        assert!(hierarchy.copied.contains(&project.join("a.kicad_sch")));
+        assert_eq!(hierarchy.unread.len(), 1, "{:?}", hierarchy.unread);
+        assert!(hierarchy.unread[0].contains("a.kicad_sch"));
+    }
+
+    /// The project file is read only when it is a regular file: a FIFO would
+    /// block the read, and a link to a device would fill memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_that_is_not_a_regular_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("top.kicad_sch"), sheets(&[])).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join("top.kicad_pro")).unwrap();
+        let Err(error) = sheet_hierarchy(&tmp.path().join("top.kicad_sch")) else {
+            panic!("a device as project file must be refused");
+        };
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+        // Control: a regular project file is read.
+        std::fs::remove_file(tmp.path().join("top.kicad_pro")).unwrap();
+        std::fs::write(tmp.path().join("top.kicad_pro"), "{}").unwrap();
+        sheet_hierarchy(&tmp.path().join("top.kicad_sch")).unwrap();
+    }
+
+    /// Only the plain `${NAME}` form is expanded; the rest of KiCad's syntax
+    /// is reported rather than guessed, since a wrong guess names a
+    /// different file.
+    #[test]
+    fn text_variable_syntax_beyond_the_plain_form_is_refused() {
+        let variables = std::collections::HashMap::from([
+            ("D".to_string(), "sub".to_string()),
+            ("N".to_string(), "${D}".to_string()),
+        ]);
+        assert_eq!(
+            expand_text_variables("${D}/a", &variables).unwrap(),
+            "sub/a"
+        );
+        assert_eq!(
+            expand_text_variables("${X}/a", &variables).unwrap(),
+            "${X}/a"
+        );
+        for text in ["${D", "${}", "\\${D}", "@{1+1}", "${${D}}", "${N}/a"] {
+            assert!(expand_text_variables(text, &variables).is_err(), "{text}");
+        }
+    }
+
+    /// On Windows a name with a drive but no root, or a root but no drive,
+    /// resolves against the current drive or folder, which in the copy is
+    /// not the project's.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_name_with_half_a_drive_path_is_refused() {
+        let dir = Path::new(r"C:\project");
+        assert!(sheet_reference(r"\abs\x.kicad_sch", dir).is_err());
+        assert!(sheet_reference(r"D:x.kicad_sch", dir).is_err());
+        assert!(sheet_reference(r"D:\x.kicad_sch", dir).is_ok());
+        assert!(sheet_reference(r"sub\x.kicad_sch", dir).is_ok());
+    }
+
+    /// kicad-cli that exits 0 without writing the netlist is reported with
+    /// the file it should have written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_netlist_kicad_cli_did_not_write_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("top.kicad_sch"), sheets(&[])).unwrap();
+        let fake = cli::test_support::noop_cli(tmp.path());
+        let ctx = ToolContext::new(
+            ServerConfig {
+                kicad_cli: fake.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(crate::router::ToolRouter::new()),
+        );
+        let result = handle_export_netlist_summary(
+            &json!({ "schematic": tmp.path().join("top.kicad_sch"), "schematic_scope": "hierarchy" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error);
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(text.contains("netlist.net"), "{text}");
+    }
+
     /// The hierarchy summary used to run kicad-cli on the project, which
     /// creates `<project>.kicad_prl` there (measured on kicad-cli 10.0.7). The
     /// fake kicad-cli does the same, and records the file it was given.
@@ -2176,7 +2449,10 @@ mod netlist_summary_tests {
             .push(json!({
                 "filename": "second.kicad_sch",
                 "name": "second",
-                "uuid": "00000000-0000-0000-0000-000000000000"
+                // A fixed identifier: with the nil one, kicad-cli 10.0.7 gives
+                // the sheet a new identifier on each run, and the components
+                // come out in a different order each time.
+                "uuid": "57ff400c-e6fe-442a-9fa2-ddb09b4b2c3e"
             }));
         std::fs::write(&pro, settings.to_string()).unwrap();
         let _ = std::fs::remove_file(project.join("pic_programmer.kicad_prl"));

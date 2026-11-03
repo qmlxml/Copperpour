@@ -100,3 +100,85 @@ New tests:
   off.
 
 All three live tests pass on kicad-cli 10.0.7.
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer measured findings 1 to 6 with probes on kicad-cli 10.0.7 and read the rest.
+
+1. **A sheet reached first by an absolute path was never copied (medium to high, measured).**
+   - The walk's visited set was keyed on the file alone. A later reference to the same file by a
+     relative path, which needs it in the copy, was therefore skipped.
+   - On complex_hierarchy with the second `ampli_ht.kicad_sch` reference made absolute:
+     - on the copy: 39 components and no warning;
+     - kicad-cli on the project: 68 components.
+   - Fixed: the visited set is keyed on the file and whether it is copied.
+   - Test: `a_sheet_named_both_ways_is_still_copied`. It failed with the old key.
+2. **A sheet the walk could not read or parse silently dropped every sheet below it (medium to
+   high, measured).**
+   - The walk read sheets through `read_schematic`, which takes a shared lock under Copperpour's
+     state folder. With that folder read-only, the summary held only the root sheet's 10
+     components, against 68, and gave no warning.
+   - Fixed in two ways:
+     - The walk now reads files directly.
+     - A sheet that cannot be read, is larger than 256 MB, or does not parse is reported in a new
+       warning, `sheet_files_unread`. A sheet that does not parse is still copied, so kicad-cli
+       meets the same file.
+   - Test: `a_sheet_that_does_not_parse_is_reported`.
+3. **A crafted `<stem>.kicad_pro` could block the call or fill memory (medium, measured; new with
+   this change).** The project file was read with no check: a FIFO blocked the call, and a link to
+   `/dev/zero` grew the server to 3.2 GB within a second. Fixed: a project file that is not a
+   regular file, or is larger than 16 MB, is refused with an error naming it. Test:
+   `a_project_file_that_is_not_a_regular_file_is_refused`, with a regular file as its control.
+4. **The walk ran on an async worker with no time limit (low, measured: 7.7 s to reach the
+   10,000-file limit with 200 KB sheets).** Fixed:
+   - the walk and the copy run on a blocking thread (`spawn_blocking`);
+   - a walk that would read more than 1 GB in total stops with an error, which bounds its time as
+     well as its memory.
+5. **kicad-cli exiting 0 without writing the netlist gave only "No such file or directory" (low).**
+   Fixed: the error names the file kicad-cli should have written. Test:
+   `a_netlist_kicad_cli_did_not_write_is_reported`.
+6. **An unreadable sheet made the whole call fail (low, a behaviour change).** After fix 2 it is
+   reported in `sheet_files_unread` and not copied. kicad-cli then leaves it out, as it does when it
+   cannot read it in the project.
+7. **The expansion differed from KiCad's for text it does not handle (low).** KiCad's
+   `ExpandTextVars` also handles:
+   - escapes (`\${`);
+   - expressions (`@{`);
+   - nested, empty and unclosed references;
+   - values that hold further variables.
+
+   Reproducing all of that would mean copying a large state machine. A wrong guess names a
+   different file, so these forms are now refused rather than guessed. The sheet is reported in a
+   new warning, `sheet_file_names_unresolved`, and is neither followed nor copied. Only the plain
+   `${NAME}` form is expanded. Test: `text_variable_syntax_beyond_the_plain_form_is_refused`.
+8. **On Windows, a name with a drive but no root folder (`D:x.kicad_sch`), or a root folder but no
+   drive (`\x.kicad_sch`), would resolve against the temporary folder's drive in the copy (low,
+   read).** Fixed: such a name is reported in `sheet_file_names_unresolved`. The test
+   `a_windows_name_with_half_a_drive_path_is_refused` runs only on Windows, so only in CI.
+9. **Disk and memory use of the copy (low, read).** It is now bounded by the limits in 2 and 4.
+10. **Not changed:**
+    - A kicad-cli installed as a snap or flatpak package may have its own `/tmp`. It then cannot see
+      the copy, and the call fails with an error. `custom_rules.rs` already runs kicad-cli on a
+      system temporary folder in the same way.
+    - When the MCP request is cancelled, `kill_on_drop` does not wait for kicad-cli to exit. On
+      Windows the temporary folder can then be left behind. This is the same as for the other
+      private-copy callers.
+    - Deeply nested parentheses in a sheet would overflow the parser's stack. The old walk had the
+      same limit; it was not measured.
+
+The reviewer found nothing in these areas:
+- degenerate sheet names: empty, `.`, a folder, a device, a FIFO, NUL and control characters;
+- a project file that is not JSON or has fields of the wrong type;
+- two calls at once on one project;
+- the temporary folder's permissions and its removal on every error path;
+- what the call returns: paths only, never file contents.
+
+**A test defect found while running the live tests after this pass:**
+- The live test `hierarchy_summary_live_follows_top_level_sheets_and_text_variables` failed in
+  three runs of four.
+- Its second top-level sheet was declared with the nil identifier. kicad-cli 10.0.7 then gives that
+  sheet a new identifier on each run. Five runs of kicad-cli on one project differed only in that
+  value, and the components came out in a different order.
+- The test now declares a fixed identifier, and has passed six runs in a row.
+- On a real project that declares a nil identifier, the order of the summary's components changes
+  between calls in the same way, whether kicad-cli runs on the project or on a copy.
