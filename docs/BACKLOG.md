@@ -142,6 +142,10 @@ Each entry names where it was found, what is wrong, and the condition that close
   project.~~ Fixed 2026-11-03** (`docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`): it
   created a `.kicad_prl` file there (measured). kicad-cli now runs on a private copy of the sheets
   and the project file, and is killed if it runs past its timeout.
+- **The hierarchy summary on a copy can differ where a field uses `${FILEPATH}` or `${VCSHASH}`**
+  (review 1 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`; not measured): kicad-cli
+  resolves them against the temporary copy, which is outside any git repository. Closing condition:
+  measured on a design that uses them, and either the values matched or the difference reported.
 - **The hierarchy summary matches pins to parts by reference alone**, so two parts with the same
   reference (unannotated `R?`) give the second `pin_count: 0`. Closing condition: matched by the
   netlist's sheet path as well.
