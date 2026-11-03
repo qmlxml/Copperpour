@@ -182,3 +182,88 @@ The reviewer found nothing in these areas:
 - The test now declares a fixed identifier, and has passed six runs in a row.
 - On a real project that declares a nil identifier, the order of the summary's components changes
   between calls in the same way, whether kicad-cli runs on the project or on a copy.
+
+## Review 3 (intent and liveness) and fix pass 3
+
+**Is the intent right?** The reviewer weighed three alternatives and concluded that the approach
+stands:
+- **A kicad-cli option or environment variable that keeps the settings out of the project.** None
+  exists: `sch export netlist` in 10.0.7 has only `--output`, `--variant` and `--format`.
+- **Running on the project and deleting the `.kicad_prl` afterwards.** Measured: kicad-cli also
+  rewrites an existing `.kicad_prl` that holds a value it does not accept. Deleting the file would
+  also race with a KiCad window opening the project. A killed kicad-cli would still leave its lock
+  file in the project.
+- **Copying the whole project folder.** The folder's size has no limit, and sheets reached by `../`
+  or by absolute paths would still need the walk.
+
+Adopted from the review: the summary's content now depends on the walk imitating eeschema, and
+reviews 1 and 2 found seven places where it did not. So the walk is now checked against kicad-cli's
+own record of what it loaded, on every call (finding 0 below).
+
+0. **Check against kicad-cli's list of loaded sheets.**
+   - The netlist lists every sheet kicad-cli built, as `(design (sheet … (title_block (source
+     "<file name>"))))`. It lists a sheet whose file is missing too (measured).
+   - `sheet_disagreements` compares those file names with the names of every sheet the walk met.
+     A name on only one side becomes a new warning, `sheet_files_disagree`.
+   - kicad-cli records only the file name, without its folder. A sheet resolved to the right name
+     in the wrong folder is therefore not caught.
+   - Tests:
+     - `sheets_kicad_cli_loaded_are_compared_with_the_walk`;
+     - the control under finding 1, on real kicad-cli output.
+   - All four live tests show no disagreement.
+1. **With no project file, the walk expanded `${PROJECTNAME}` to the schematic's name; kicad-cli
+   expands it to nothing (medium).**
+   - Measured: `${PROJECTNAME}_amp.kicad_sch` was loaded as `_amp.kicad_sch`.
+   - The walk copied `top_amp.kicad_sch` instead, so the summary lacked a sheet and gave no warning.
+   - This happens for a loose schematic, and for a child sheet given as the root.
+   - Fixed: `${PROJECTNAME}` is empty when the project file does not exist.
+   - Tests:
+     - `projectname_is_empty_without_a_project_file`;
+     - the live test `hierarchy_summary_live_expands_projectname_without_a_project_file`, on
+       complex_hierarchy without its project file. It holds both `_amp.kicad_sch` and a decoy
+       `complex_hierarchy_amp.kicad_sch`.
+   - Control: with the old expansion, the live test failed and the response carried
+     `sheet_files_disagree` naming `_amp.kicad_sch`.
+2. **The simulation's private copy has the top-level-sheet defect that review 1 found here
+   (medium to high, measured).**
+   - With a second top-level sheet, kicad-cli gave 130 components instead of 68, and the SPICE deck
+     held both `U1` and `U1#1`.
+   - By reading, the two copies also disagree on:
+     - text variables;
+     - files reached through linked folders;
+     - `../` sheets;
+     - missing sheets.
+   - Not fixed in this step, since it is a separate tool with its own refusals. Recorded in
+     `docs/BACKLOG.md`, with one shared walk as the closing condition.
+3. **The other kicad-cli callers still write `.kicad_prl` into the project (medium).**
+   - Measured for ERC, schematic SVG, BOM, schematic PDF and DRC; several of these tools are reads.
+   - This step fixes one tool of about ten. Recorded in `docs/BACKLOG.md`, with the callers listed.
+4. **A dropped request could leave the temporary folder behind (low, read).** The folder was owned
+   by the async call, while the copy ran on a blocking thread that would recreate it after the
+   call's cleanup. Fixed: the folder is created and owned inside the blocking task and handed back
+   with its result, so whoever holds it last removes it.
+5. **The walk had no time limit (low, read).** A read from a network share whose server stopped
+   answering can block without end.
+   - Fixed: the walk is awaited for at most 300 s, after which the call returns an error saying that
+     kicad-cli was not run.
+   - The blocked thread itself cannot be stopped.
+   - Not tested: the limit is a constant, and a test would wait 300 s.
+6. **The public API documentation was out of date.** Updated:
+   - `tool-directory.md`;
+   - the unreleased migration note `docs/api-migrations/schematic-sheet-and-template-fixes.md`,
+     which now lists the new warning codes and the new refusals;
+   - the tool description, which now says the hierarchy scope writes nothing into the project.
+7. **Rule A.**
+   - `a_sheet_named_by_an_absolute_path_is_not_copied` now names the state in which not copying
+     would be wrong: a relative path reaching the same file. That state is covered by
+     `a_sheet_named_both_ways_is_still_copied`.
+   - The expansion test now names the case in which leaving an unknown variable as written is
+     wrong: names KiCad supplies itself, such as `CURRENT_DATE` and `VCSHASH`. That case is now
+     caught by `sheet_files_disagree`.
+8. **A project file that is not readable JSON was taken for "no project" without a report (low).**
+   Fixed: a new warning, `project_file_unread`. Test: `a_project_file_that_is_not_json_is_reported`.
+
+Checked by the reviewer with nothing found:
+- a root declared by absolute path in `top_level_sheets`;
+- a root that is not among the declared sheets: kicad-cli loads it alone, as the walk assumes;
+- kicad-cli processes and lock files after a timeout.

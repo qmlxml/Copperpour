@@ -11,10 +11,23 @@
 - `connect_to_net` and `batch_connect_to_net` accept `label_orientation` (`"horizontal"`, the
   default, or `"along_stub"`).
 - `export_netlist_summary` accepts `schematic_scope` (`"file"`, the default, or `"hierarchy"`); a value
-  that is not one of those strings is refused. The hierarchy scope runs kicad-cli, and its response
-  has `warnings`: `sheet_files_missing` (referenced sheet files that do not exist, whose parts and
-  nets are therefore absent) and `not_the_project_root` (the file given is not the project's root
-  schematic and was summarised as if it were).
+  that is not one of those strings is refused. The hierarchy scope runs kicad-cli on a temporary
+  copy of the sheets and the project file, so it writes nothing into the project, and its response
+  has `warnings`:
+  - `sheet_files_missing`: referenced sheet files, including top-level sheets the project file
+    lists, that do not exist, whose parts and nets are therefore absent;
+  - `sheet_files_unread`: sheet files that exist but cannot be read or parsed, so the sheets they
+    name may be absent;
+  - `sheet_file_names_unresolved`: sheet file names using text-variable syntax beyond a plain
+    `${NAME}`, or (on Windows) a drive without its root folder or the reverse;
+  - `sheet_files_disagree`: sheet files kicad-cli loaded that were not found to copy, or the
+    reverse;
+  - `project_file_unread`: the project file exists but is not readable JSON;
+  - `not_the_project_root`: the file given is not the project's root schematic and was summarised
+    as if it were.
+
+  A project file that is not a regular file or is larger than 16 MB is refused with an error, as is
+  a design whose sheet files hold more than 1 GB or that cannot be read within 300 s.
 - `audit_power_rails` judges global power rails on the whole design in a hierarchy review and adds
   `rail_coverage`, `global_rail` and `rail` fields; `(power local)` symbols are not treated as global.
 - `apply_template` now wires its connection map instead of returning `connections_to_wire` (removed):

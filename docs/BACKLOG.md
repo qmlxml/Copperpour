@@ -146,6 +146,28 @@ Each entry names where it was found, what is wrong, and the condition that close
   (review 1 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`; not measured): kicad-cli
   resolves them against the temporary copy, which is outside any git repository. Closing condition:
   measured on a design that uses them, and either the values matched or the difference reported.
+- **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
+  (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
+  10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
+  also rewrites an existing `.kicad_prl` holding a value it does not accept.
+  - Callers: `run_erc`, the schematic renders and baseline tools, `export_pdf`, `generate_netlist`,
+    the BOM exports, `render_schematic_svg`, `run_drc` (DRC, design review, manufacturing) and
+    `render_pcb_png`.
+  - Several of these are reads.
+  - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
+    `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
+- **The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
+  differently from the netlist summary's walk** (review 3 of the same log). Measured with a second
+  top-level sheet listed in the project file: the copy omits it while copying the project file that
+  lists it, and kicad-cli gave 130 components (the root sheet twice) instead of 68. The SPICE deck
+  then holds both `U1` and `U1#1`. By reading, it also:
+  - does not expand text variables in sheet file names;
+  - copies a file reached through a linked folder under its resolved path;
+  - refuses `../` sheets;
+  - fails on a missing sheet.
+
+  Closing condition: one shared hierarchy walk, with the simulation's stricter refusals applied to
+  its result.
 - **The hierarchy summary matches pins to parts by reference alone**, so two parts with the same
   reference (unannotated `R?`) give the second `pin_count: 0`. Closing condition: matched by the
   netlist's sheet path as well.
