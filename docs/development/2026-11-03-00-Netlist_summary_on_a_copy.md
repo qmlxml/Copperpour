@@ -267,3 +267,35 @@ Checked by the reviewer with nothing found:
 - a root declared by absolute path in `top_level_sheets`;
 - a root that is not among the declared sheets: kicad-cli loads it alone, as the walk assumes;
 - kicad-cli processes and lock files after a timeout.
+
+## As shipped, against the backlog item
+
+Planned: "run on a private copy, as the simulation's export does."
+
+Shipped:
+- **The hierarchy scope runs kicad-cli on a private copy.** The copy holds the sheets and the
+  project file. kicad-cli is killed if it runs past its timeout.
+- **It is not done "as the simulation's export does".** That copy (`take_snapshot`) turned out to
+  share the defects review 1 found here. The netlist summary has its own walk instead, which
+  imitates eeschema's resolution of sheet file names:
+  - plain `${NAME}` variables;
+  - the top-level sheets listed in the project file;
+  - paths compared as written.
+- **The walk is checked on every call** against kicad-cli's own list of the sheets it loaded.
+- **Every known way the summary can be incomplete is reported as a warning.** There are four new
+  warning codes beside the two that existed.
+
+Not shipped, recorded in `docs/BACKLOG.md`:
+- one walk shared with the simulation;
+- the same change for the other tools that run kicad-cli on a user's project;
+- the `${FILEPATH}` and `${VCSHASH}` difference.
+
+Commits:
+- `ac9c14be`: implementation;
+- `12c19f44`: review 1 fixes;
+- `769bfd86`: review 2 fixes;
+- `e1898398`: review 3 fixes.
+
+Gate after fix pass 3 (`logs/gate-netlist-summary-copy.summary`): 3,831 passed, 0 failed, 118
+ignored, `home-untouched` PASS. The four ignored live tests `hierarchy_summary_live_*` pass on
+kicad-cli 10.0.7. `scripts/run_live_tests.sh` already runs them by that name.
