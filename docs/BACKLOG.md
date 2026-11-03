@@ -138,9 +138,10 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **`apply_template` wires pins by reference name**, so a `ref_start` that collides with an existing
   part also wires that part's pins. Closing condition: the refusal of a colliding `ref_start`, or
   wiring by the placed instances' UUIDs.
-- **`export_netlist_summary` with `schematic_scope: "hierarchy"` runs kicad-cli on the live project**,
-  which creates a `.kicad_prl` file there (measured; no lock left); the file scope is a pure read.
-  Closing condition: run on a private copy, as the simulation's export does.
+- **~~`export_netlist_summary` with `schematic_scope: "hierarchy"` runs kicad-cli on the live
+  project.~~ Fixed 2026-11-03** (`docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`): it
+  created a `.kicad_prl` file there (measured). kicad-cli now runs on a private copy of the sheets
+  and the project file, and is killed if it runs past its timeout.
 - **The hierarchy summary matches pins to parts by reference alone**, so two parts with the same
   reference (unannotated `R?`) give the second `pin_count: 0`. Closing condition: matched by the
   netlist's sheet path as well.

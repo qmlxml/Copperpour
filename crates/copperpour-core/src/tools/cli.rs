@@ -1606,6 +1606,28 @@ pub async fn export_netlist(
     output: &Path,
     format: &str,
 ) -> Result<()> {
+    export_netlist_with(cli, schematic, output, format, false).await
+}
+
+/// [`export_netlist`] on a private copy of a project: kicad-cli is killed if it
+/// runs past its timeout. Only for copies no user project depends on, because
+/// a killed kicad-cli leaves its project lock behind (see [`run_cli_owned`]).
+pub(crate) async fn export_netlist_on_private_copy(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+) -> Result<()> {
+    export_netlist_with(cli, schematic, output, format, true).await
+}
+
+async fn export_netlist_with(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+    kill_on_timeout: bool,
+) -> Result<()> {
     // Map friendly names to v10 format values
     let lower = format.to_lowercase();
     let v10_format = match lower.as_str() {
@@ -1623,12 +1645,14 @@ pub async fn export_netlist(
         "export",
         "netlist",
         "--output",
-        output.to_str().unwrap(),
+        output
+            .to_str()
+            .context("netlist output path is not UTF-8")?,
         "--format",
         v10_format,
-        schematic.to_str().unwrap(),
+        schematic.to_str().context("schematic path is not UTF-8")?,
     ];
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
     Ok(())
 }
 
