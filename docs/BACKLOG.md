@@ -111,7 +111,7 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **Between the include size check and the read a file could be swapped** past the 64 MiB inline
   limit. Closing condition: read with a bound instead of checking first.
 - **The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
-  differently from the netlist summary's walk** (review 3 of the same log). Measured on pic_programmer
+  differently from the netlist summary's walk** (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`). Measured on pic_programmer
   with a second top-level sheet listed in the project file: the copy omits that sheet while copying
   the project file that lists it. kicad-cli gave 130 components, with the root sheet's parts listed
   twice, against 68 on a copy holding every sheet. The SPICE deck
