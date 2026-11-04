@@ -51,6 +51,17 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **Manufacturing exports on a staged snapshot are not killed on timeout**
   (`manufacturing.rs`, snapshot mode, through `run_cli`), although the snapshot is a private copy.
   Same as Copperpour before this work. Closing condition: those calls use the private-copy runner.
+- **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
+  (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
+  10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
+  also rewrites an existing `.kicad_prl` holding a value it does not accept.
+  - MCP tools that do it: `run_erc`; the schematic render and baseline tools; `export_schematic_pdf`
+    and `export_pdf` (the PCB PDF); `generate_netlist`; `update_pcb_from_schematic`; the BOM
+    exports; `get_schematic_view`; `snapshot_project`; `run_drc`, design review and the
+    manufacturing tools (through DRC); and the PCB PNG render.
+  - Several of these are reads.
+  - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
+    `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
 
 ## SPICE simulation (plan step 4)
 
@@ -99,6 +110,19 @@ Each entry names where it was found, what is wrong, and the condition that close
   backslashes. Closing condition: tested, or the path passed another way.
 - **Between the include size check and the read a file could be swapped** past the 64 MiB inline
   limit. Closing condition: read with a bound instead of checking first.
+- **The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
+  differently from the netlist summary's walk** (review 3 of the same log). Measured on pic_programmer
+  with a second top-level sheet listed in the project file: the copy omits that sheet while copying
+  the project file that lists it. kicad-cli gave 130 components, with the root sheet's parts listed
+  twice, against 68 on a copy holding every sheet. The SPICE deck
+  then holds both `U1` and `U1#1`. By reading, it also:
+  - does not expand text variables in sheet file names;
+  - copies a file reached through a linked folder under its resolved path;
+  - refuses `../` sheets;
+  - fails on a missing sheet.
+
+  Closing condition: one shared hierarchy walk, with the simulation's stricter refusals applied to
+  its result.
 
 ## Freerouting (plan step 5)
 
@@ -146,28 +170,6 @@ Each entry names where it was found, what is wrong, and the condition that close
   (review 1 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`; not measured): kicad-cli
   resolves them against the temporary copy, which is outside any git repository. Closing condition:
   measured on a design that uses them, and either the values matched or the difference reported.
-- **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
-  (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
-  10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
-  also rewrites an existing `.kicad_prl` holding a value it does not accept.
-  - Callers: `run_erc`, the schematic renders and baseline tools, `export_pdf`, `generate_netlist`,
-    the BOM exports, `render_schematic_svg`, `run_drc` (DRC, design review, manufacturing) and
-    `render_pcb_png`.
-  - Several of these are reads.
-  - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
-    `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
-- **The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
-  differently from the netlist summary's walk** (review 3 of the same log). Measured with a second
-  top-level sheet listed in the project file: the copy omits it while copying the project file that
-  lists it, and kicad-cli gave 130 components (the root sheet twice) instead of 68. The SPICE deck
-  then holds both `U1` and `U1#1`. By reading, it also:
-  - does not expand text variables in sheet file names;
-  - copies a file reached through a linked folder under its resolved path;
-  - refuses `../` sheets;
-  - fails on a missing sheet.
-
-  Closing condition: one shared hierarchy walk, with the simulation's stricter refusals applied to
-  its result.
 - **The hierarchy summary matches pins to parts by reference alone**, so two parts with the same
   reference (unannotated `R?`) give the second `pin_count: 0`. Closing condition: matched by the
   netlist's sheet path as well.

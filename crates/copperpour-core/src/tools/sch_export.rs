@@ -668,8 +668,9 @@ async fn handle_export_netlist_summary(
 }
 
 /// [`handle_export_netlist_summary`] for the whole design: kicad-cli flattens
-/// every sheet below `sch_path`, merging nets across sheet pins, hierarchical
-/// labels and power symbols exactly as KiCad does.
+/// every sheet below `sch_path`, and the other top-level sheets the project
+/// file lists when `sch_path` is one of them, merging nets across sheet pins,
+/// hierarchical labels and power symbols exactly as KiCad does.
 async fn hierarchy_netlist_summary(
     sch_path: &Path,
     ctx: &ToolContext,
@@ -817,7 +818,7 @@ async fn hierarchy_netlist_summary(
 /// - when the project lists more than one top-level sheet in
 ///   `schematic.top_level_sheets` and `root` is one of them, all of them are
 ///   loaded, each resolved against the project folder;
-/// - a file is loaded once per spelling of its full path, so a file reached
+/// - a file is loaded once per text of its full path, so a file reached
 ///   through two folders (a symbolic link) is read in both, with its own
 ///   sheets resolved against each.
 struct SheetHierarchy {
@@ -2136,7 +2137,7 @@ mod netlist_summary_tests {
         assert_eq!(copied_root, into.join("top.kicad_sch"));
     }
 
-    /// eeschema loads a file once per spelling of its path, so a file
+    /// eeschema loads a file once per text of its path, so a file
     /// reached through a symbolic link has its own sheets resolved in the
     /// linked folder as well.
     #[cfg(unix)]
@@ -2170,7 +2171,7 @@ mod netlist_summary_tests {
 
     /// A link that names its own folder makes the paths grow with each
     /// level. The walk still ends: the system refuses a path through too
-    /// many links (40 on Linux), so the deepest spelling is a missing file.
+    /// many links (40 on Linux), so the deepest path is a missing file.
     #[cfg(unix)]
     #[test]
     fn a_link_to_its_own_folder_ends_the_walk() {

@@ -51,11 +51,14 @@ The reviewer measured findings 1 and 2 on kicad-cli 10.0.7 and confirmed the res
    - A KiCad 10 project can list several top-level sheets in `schematic.top_level_sheets`.
      `EESCHEMA_HELPERS::LoadSchematic` loads all of them when the given file is one of them.
    - The copy carried the `.kicad_pro`, which lists them, but only the root's own sub-sheets.
-   - On pic_programmer with a second top-level sheet:
+   - On pic_programmer (63 components) with a second top-level sheet holding the one-resistor
+     `power_rail` test schematic:
      - kicad-cli on the project gave 64 components;
-     - on the copy it gave 125 components (pic_programmer twice) and no `/second/` sheet.
-   - Fixed: the walk adds every listed top-level sheet when the root is one of them, resolved
-     against the project folder. A listed sheet that does not exist is reported in
+     - on the copy it gave 125 components, with only 63 distinct references, and no `/second/`
+       sheet. So pic_programmer's parts were listed twice. Why the count is 125 and not 126 was not
+       investigated.
+   - Fixed: the walk (`sheet_hierarchy`, which follows sheet references from the root) adds every
+     listed top-level sheet when the root is one of them, resolved against the project folder. A listed sheet that does not exist is reported in
      `sheet_files_missing`; KiCad leaves it out without a message.
 2. **Text variables in a sheet's file name were not expanded (medium).**
    - eeschema expands the project's text variables in a sheet's file name before resolving it
@@ -71,12 +74,12 @@ The reviewer measured findings 1 and 2 on kicad-cli 10.0.7 and confirmed the res
    read by kicad-cli where it is, so copying it was of no use. Fixed: a file reached through an
    absolute path is not copied and does not widen the folder layout. Its own sheets are still
    checked for the missing-sheet warning.
-4. **A file reached by two spellings of its path, through a symbolic link, had the sheets below the
-   second spelling left out (low).** KiCad loads a file once per spelling of its full path. Fixed:
+4. **A file reached by two different texts of its path, through a symbolic link, had the sheets
+   below the second one left out (low).** KiCad loads a file once per text of its full path. Fixed:
    the walk now keys on the path as written, not the resolved one.
    - A link that names its own folder then makes the paths grow with each level.
    - The walk still ends: the system refuses a path through more than 40 links on Linux, so the
-     deepest spelling reads as a missing file. KiCad meets the same limit.
+     deepest path reads as a missing file. KiCad meets the same limit.
    - A limit of 10,000 files stops the walk on systems without such a limit.
 5. **A field using `${FILEPATH}` or `${VCSHASH}` resolves against the copy (low, not measured).**
    This is not fixed. It is stated in the doc comment of `copy_hierarchy` and recorded in
@@ -93,17 +96,19 @@ New tests:
 - `a_sheet_named_by_an_absolute_path_is_not_copied`;
 - `a_file_reached_through_a_link_has_its_sheets_copied_there`;
 - `a_link_to_its_own_folder_ends_the_walk`;
-- `a_missing_root_is_an_error`, which now goes through the handler;
 - the live test `hierarchy_summary_live_follows_top_level_sheets_and_text_variables`. It uses
   pic_programmer with both cases from findings 1 and 2, and compares with kicad-cli on the project.
   It failed with the top-level sheets switched off, and failed again with the expansion switched
   off.
 
+Changed test: `a_missing_root_is_an_error` now goes through the handler, since the copy no longer
+checks the root itself.
+
 All three live tests pass on kicad-cli 10.0.7.
 
 ## Review 2 (robustness) and fix pass 2
 
-The reviewer measured findings 1 to 6 with probes on kicad-cli 10.0.7 and read the rest.
+The reviewer measured findings 1 to 6 with test projects run through kicad-cli 10.0.7 and read the rest.
 
 1. **A sheet reached first by an absolute path was never copied (medium to high, measured).**
    - The walk's visited set was keyed on the file alone. A later reference to the same file by a
@@ -113,7 +118,7 @@ The reviewer measured findings 1 to 6 with probes on kicad-cli 10.0.7 and read t
      - kicad-cli on the project: 68 components.
    - Fixed: the visited set is keyed on the file and whether it is copied.
    - Test: `a_sheet_named_both_ways_is_still_copied`. It failed with the old key.
-2. **A sheet the walk could not read or parse silently dropped every sheet below it (medium to
+2. **A sheet the walk could not read or parse left out every sheet below it without a message (medium to
    high, measured).**
    - The walk read sheets through `read_schematic`, which takes a shared lock under Copperpour's
      state folder. With that folder read-only, the summary held only the root sheet's 10
@@ -215,19 +220,23 @@ own record of what it loaded, on every call (finding 0 below).
    expands it to nothing (medium).**
    - Measured: `${PROJECTNAME}_amp.kicad_sch` was loaded as `_amp.kicad_sch`.
    - The walk copied `top_amp.kicad_sch` instead, so the summary lacked a sheet and gave no warning.
-   - This happens for a loose schematic, and for a child sheet given as the root.
+   - This happens for a schematic with no project file, and for a child sheet given as the root.
    - Fixed: `${PROJECTNAME}` is empty when the project file does not exist.
    - Tests:
      - `projectname_is_empty_without_a_project_file`;
      - the live test `hierarchy_summary_live_expands_projectname_without_a_project_file`, on
-       complex_hierarchy without its project file. It holds both `_amp.kicad_sch` and a decoy
-       `complex_hierarchy_amp.kicad_sch`.
+       complex_hierarchy without its project file. It holds both `_amp.kicad_sch` and a file
+       `complex_hierarchy_amp.kicad_sch`, which the walk would wrongly pick if it expanded
+       `${PROJECTNAME}` to the schematic's name.
    - Control: with the old expansion, the live test failed and the response carried
      `sheet_files_disagree` naming `_amp.kicad_sch`.
 2. **The simulation's private copy has the top-level-sheet defect that review 1 found here
    (medium to high, measured).**
-   - With a second top-level sheet, kicad-cli gave 130 components instead of 68, and the SPICE deck
-     held both `U1` and `U1#1`.
+   - On pic_programmer with a second top-level sheet listed in its project file, kicad-cli gave 68
+     components on a copy holding every sheet. On a copy laid out as the simulation lays it out,
+     without the second sheet, it gave 130, with the root sheet's parts listed twice. The SPICE deck
+     held both `U1` and `U1#1`. The second sheet's contents were not recorded, so 130 cannot be
+     derived from 68.
    - By reading, the two copies also disagree on:
      - text variables;
      - files reached through linked folders;
@@ -240,11 +249,12 @@ own record of what it loaded, on every call (finding 0 below).
    - This step fixes one tool of about ten. Recorded in `docs/BACKLOG.md`, with the callers listed.
 4. **A dropped request could leave the temporary folder behind (low, read).** The folder was owned
    by the async call, while the copy ran on a blocking thread that would recreate it after the
-   call's cleanup. Fixed: the folder is created and owned inside the blocking task and handed back
-   with its result, so whoever holds it last removes it.
+   call's cleanup. Fixed: the folder is created inside the blocking task and returned in the task's
+   result. If the call has already returned or been cancelled, that result is dropped when the task
+   finishes, and dropping it removes the folder.
 5. **The walk had no time limit (low, read).** A read from a network share whose server stopped
    answering can block without end.
-   - Fixed: the walk is awaited for at most 300 s, after which the call returns an error saying that
+   - Fixed: the walk and the copy are awaited for at most 300 s, after which the call returns an error saying that
      kicad-cli was not run.
    - The blocked thread itself cannot be stopped.
    - Not tested: the limit is a constant, and a test would wait 300 s.
@@ -253,7 +263,8 @@ own record of what it loaded, on every call (finding 0 below).
    - the unreleased migration note `docs/api-migrations/schematic-sheet-and-template-fixes.md`,
      which now lists the new warning codes and the new refusals;
    - the tool description, which now says the hierarchy scope writes nothing into the project.
-7. **Rule A.**
+7. **Rule A** (a test that asserts an action is not taken must say why not acting is right, and
+   name the state in which not acting would be wrong).
    - `a_sheet_named_by_an_absolute_path_is_not_copied` now names the state in which not copying
      would be wrong: a relative path reaching the same file. That state is covered by
      `a_sheet_named_both_ways_is_still_copied`.
@@ -273,7 +284,8 @@ Checked by the reviewer with nothing found:
 Planned: "run on a private copy, as the simulation's export does."
 
 Shipped:
-- **The hierarchy scope runs kicad-cli on a private copy.** The copy holds the sheets and the
+- **The hierarchy scope runs kicad-cli on a private copy.** Sheets named by an absolute path are
+  the exception: kicad-cli reads them where they are. The copy holds the other sheets and the
   project file. kicad-cli is killed if it runs past its timeout.
 - **It is not done "as the simulation's export does".** That copy (`take_snapshot`) turned out to
   share the defects review 1 found here. The netlist summary has its own walk instead, which
@@ -282,8 +294,10 @@ Shipped:
   - the top-level sheets listed in the project file;
   - paths compared as written.
 - **The walk is checked on every call** against kicad-cli's own list of the sheets it loaded.
-- **Every known way the summary can be incomplete is reported as a warning.** There are four new
-  warning codes beside the two that existed.
+- **Each way found in the three reviews that can leave sheets out of the summary is reported as a
+  warning**, with one exception: a sheet resolved to the right file name in the wrong folder, since
+  the check compares file names only. The `${FILEPATH}` and `${VCSHASH}` difference is not reported
+  either; see the backlog. There are four new warning codes beside the two that existed.
 
 Not shipped, recorded in `docs/BACKLOG.md`:
 - one walk shared with the simulation;
@@ -299,3 +313,40 @@ Commits:
 Gate after fix pass 3 (`logs/gate-netlist-summary-copy.summary`): 3,831 passed, 0 failed, 118
 ignored, `home-untouched` PASS. The four ignored live tests `hierarchy_summary_live_*` pass on
 kicad-cli 10.0.7. `scripts/run_live_tests.sh` already runs them by that name.
+
+## Documentation review
+
+An independent reviewer checked every claim in this log, the backlog entries, `tool-directory.md`,
+the migration note and the code comments against the code, the commits and the gate summary.
+
+Confirmed:
+- the limits;
+- the six warning codes;
+- every function and test name cited;
+- the commit attributions;
+- the gate figures.
+
+Corrected:
+- "Every known way the summary can be incomplete is reported" was too strong. The as-shipped record
+  now names the two cases that are not reported.
+- The backlog's list of other kicad-cli callers mixed internal function names with tool names, and
+  left out three tools. It now names MCP tools only, adds `update_pcb_from_schematic`,
+  `snapshot_project` and `export_schematic_pdf`, and sits under "kicad-cli processes". The
+  simulation item moved under "SPICE simulation".
+- The component counts of review 1, finding 1 and review 3, finding 2 now name the design and the
+  baseline. For both, the record also says where the arithmetic does not close: 125 is not twice
+  63, and the content of the second sheet in review 3 was not recorded.
+- The tool directory, the migration note and this log now say that sheets named by an absolute
+  path are not copied.
+- The migration note now gives the full meaning of `sheet_files_missing` (also a path that is not
+  a regular file, or that passes through too many links) and of `sheet_files_unread` (also a file
+  over 256 MB). It also lists the 10,000-file refusal.
+- The 300 s limit covers the copy as well as the walk.
+- `a_missing_root_is_an_error` was changed, not added.
+- Rule A is stated where it is cited.
+- The doc comment of `hierarchy_netlist_summary` now mentions the other top-level sheets.
+- Wording: "spelling of its path" became "text of its path". Other compressed phrases were written
+  out.
+
+The commit message of `e1898398` says the tool description lists the new warnings. It does not:
+the description says only that nothing is written into the project. The commit is not rewritten.
