@@ -1005,20 +1005,6 @@ struct CandidateRules {
     connectivity_diagnostic: Option<String>,
 }
 
-/// Whether a `.kicad_pro` sets the unconnected-items check to "ignore".
-/// kicad-cli then reports that category as an empty list, which would read as
-/// a fully routed board. A file that cannot be read as JSON gives `false`.
-fn ignores_unconnected_items(project: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(project)
-        .ok()
-        .and_then(|project| {
-            project["board"]["design_settings"]["rule_severities"]["unconnected_items"]
-                .as_str()
-                .map(|severity| severity == "ignore")
-        })
-        .unwrap_or(false)
-}
-
 /// Replace every occurrence of `from` in `haystack`. The braced and
 /// parenthesised `KIPRJMOD` forms are replaced before the bare one, so the
 /// bare form never matches inside them.
@@ -1119,18 +1105,15 @@ async fn candidate_drc(
         }
     }
     let mut report = cli::run_drc_on_private_copy(cli_path, &copy, false).await?;
-    let mut connectivity_diagnostic = None;
-    let project_file = source.with_extension("kicad_pro");
-    if let Ok(project) = tokio::fs::read(&project_file).await {
-        if ignores_unconnected_items(&project) && report.unconnected_items.is_some() {
-            report.unconnected_items = None;
-            connectivity_diagnostic = Some(format!(
-                "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
-                 whether or not the board is routed; connectivity was not checked",
-                project_file.display()
-            ));
-        }
-    }
+    // `run_drc_on_private_copy` sees the project file copied beside the
+    // candidate; the message names the source project's file instead.
+    let connectivity_diagnostic = report.unconnected_items_diagnostic.take().map(|_| {
+        format!(
+            "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
+             whether or not the board is routed; connectivity was not checked",
+            source.with_extension("kicad_pro").display()
+        )
+    });
     if report.schematic_parity.is_none() {
         report.schematic_parity_diagnostic = Some(
             "schematic parity is not checked for an SES candidate: its DRC runs on a temporary \
@@ -3471,10 +3454,10 @@ mod specctra_drc_evidence_tests {
             br#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#;
         let error =
             br#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#;
-        assert!(ignores_unconnected_items(ignore));
-        assert!(!ignores_unconnected_items(error));
-        assert!(!ignores_unconnected_items(b"{}"));
-        assert!(!ignores_unconnected_items(b"not json"));
+        assert!(cli::ignores_unconnected_items(ignore));
+        assert!(!cli::ignores_unconnected_items(error));
+        assert!(!cli::ignores_unconnected_items(b"{}"));
+        assert!(!cli::ignores_unconnected_items(b"not json"));
     }
 
     /// A project that ignores unconnected items gets an empty list from
@@ -3868,6 +3851,7 @@ mod specctra_drc_evidence_tests {
             schematic_parity: Some(Vec::new()),
             ownership_diagnostic: None,
             schematic_parity_diagnostic: None,
+            unconnected_items_diagnostic: None,
         }
     }
 

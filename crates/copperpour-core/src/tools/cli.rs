@@ -281,6 +281,12 @@ pub struct DrcReport {
     /// category at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schematic_parity_diagnostic: Option<String>,
+    /// Why `unconnected_items` is `None` although kicad-cli reported the
+    /// category: the board's project sets that check's severity to "ignore",
+    /// and kicad-cli then reports an empty list whether or not the board is
+    /// routed. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconnected_items_diagnostic: Option<String>,
 }
 
 impl DrcReport {
@@ -1577,6 +1583,19 @@ async fn run_drc_with(
     // KiCad's reporter may write the not-run message to either stream.
     let kicad_output = format!("{}\n{}", output.stderr, output.stdout);
     apply_parity_evidence(&mut report, &kicad_output, pcb);
+    // An empty list from a check the project switched off is not a routed
+    // board (step 2b review 3; the SES import had this, plain DRC did not).
+    let project_file = pcb.with_extension("kicad_pro");
+    if let Ok(project) = tokio::fs::read(&project_file).await {
+        if ignores_unconnected_items(&project) && report.unconnected_items.is_some() {
+            report.unconnected_items = None;
+            report.unconnected_items_diagnostic = Some(format!(
+                "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
+                 whether or not the board is routed; connectivity was not checked",
+                project_file.display()
+            ));
+        }
+    }
 
     // Ownership comes from the exact board this DRC ran on, and it is attached
     // here — the one path `run_drc` and `get_drc_violations` share — so the two
@@ -1597,6 +1616,20 @@ async fn run_drc_with(
     }
 
     Ok(report)
+}
+
+/// Whether a `.kicad_pro` sets the unconnected-items check to "ignore".
+/// kicad-cli then reports that category as an empty list, which would read as
+/// a fully routed board. A file that cannot be read as JSON gives `false`.
+pub(crate) fn ignores_unconnected_items(project: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(project)
+        .ok()
+        .and_then(|project| {
+            project["board"]["design_settings"]["rule_severities"]["unconnected_items"]
+                .as_str()
+                .map(|severity| severity == "ignore")
+        })
+        .unwrap_or(false)
 }
 
 /// The `kicad-cli pcb drc` argument list. Split out so a test can pin what is
@@ -1771,6 +1804,7 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
         schematic_parity: category(raw, "schematic_parity"),
         ownership_diagnostic: None,
         schematic_parity_diagnostic: None,
+        unconnected_items_diagnostic: None,
     })
 }
 

@@ -1317,6 +1317,17 @@ async fn handle_run_design_review(
                             "schematic parity was not checked: {reason}; this review \
                              cannot speak to whether the board matches its schematic"
                         ),
+                        ("unconnected_items", _)
+                            if report.unconnected_items_diagnostic.is_some() =>
+                        {
+                            format!(
+                                "{}; this review cannot speak to whether the board is routed",
+                                report
+                                    .unconnected_items_diagnostic
+                                    .as_deref()
+                                    .unwrap_or_default()
+                            )
+                        }
                         _ => format!(
                             "kicad-cli did not report '{missing}', so this review \
                              cannot speak to that class of problem"

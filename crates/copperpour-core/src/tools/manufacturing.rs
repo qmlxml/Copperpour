@@ -1532,6 +1532,18 @@ async fn handle_validate_for_manufacturing(
                 // Two different fixes hide behind a null parity count: an
                 // older kicad-cli, or no schematic beside the board (#516).
                 let (issue, fix) = match (missing, &report.schematic_parity_diagnostic) {
+                    ("unconnected_items", _) if report.unconnected_items_diagnostic.is_some() => (
+                        format!(
+                            "DRC unconnected items were not checked: {}",
+                            report
+                                .unconnected_items_diagnostic
+                                .as_deref()
+                                .unwrap_or_default()
+                        ),
+                        "Readiness cannot be established without it; set the project's \
+                         unconnected-items severity back to warning or error in Board Setup, \
+                         then re-run",
+                    ),
                     ("schematic_parity", Some(reason)) => (
                         format!("DRC schematic parity was not checked: {reason}"),
                         "Readiness cannot be established without it; save the project's \

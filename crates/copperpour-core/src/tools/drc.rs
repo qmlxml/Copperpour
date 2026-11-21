@@ -573,6 +573,48 @@ mod tests {
         );
     }
 
+    /// A project that sets the unconnected-items check to "ignore" gets an
+    /// empty list from kicad-cli whatever the routing, so both DRC tools
+    /// report the count as unchecked (null) and say why, rather than zero.
+    /// Reporting a count would be right for any other severity, which the
+    /// control below checks.
+    #[tokio::test]
+    async fn an_ignored_unconnected_check_is_reported_as_unchecked() {
+        for tool in ["run_drc", "get_drc_violations"] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("clock.kicad_pcb");
+            std::fs::write(&board, OLD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+            )
+            .unwrap();
+            let executable = cli_fixture(dir.path(), &board);
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["isError"], false, "{result}");
+            assert!(result["unconnected_items"].is_null(), "{tool}: {result}");
+            assert!(
+                result["unconnected_items_diagnostic"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("ignore")),
+                "{tool}: {result}"
+            );
+            // Control: with the check at "error", the empty list is a count.
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#,
+            )
+            .unwrap();
+            cli_fixture(dir.path(), &board);
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["unconnected_items"], 0, "{tool}: {result}");
+            assert!(
+                result["unconnected_items_diagnostic"].is_null(),
+                "{tool}: {result}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn served_file_only_drc_does_not_require_ipc_or_save() {
         for tool in ["run_drc", "get_drc_violations"] {

@@ -337,6 +337,10 @@ async fn handle_run_drc(
             // beside the board — kicad-cli writes an empty array then, which
             // is not a checked zero (#516).
             "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
+            // Present only when unconnected items are null because the
+            // project set that check to "ignore": an empty list then is not
+            // a routed board.
+            "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
             "filtered_count": filtered.len(),
             "errors": errors,
             "warnings": warnings,

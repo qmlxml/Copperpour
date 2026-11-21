@@ -34,9 +34,9 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **The live test `specctra_live_undo_test` has not been run since step 2b**; it needs KiCad and
   Freerouting. It now asserts that IPC item IDs appear in the saved candidate, the assumption the
   introduced/preexisting split rests on. Closing condition: run once and passed.
-- **Plain `run_drc` reports zero unconnected items without saying that the project set the check to
-  "ignore"** (found in step 2b review 3; `apply_specctra_ses` now handles it). Closing condition: the
-  same handling in `run_drc`, or a decision that it is intended.
+- **~~Plain `run_drc` reports zero unconnected items without saying that the project set the check to
+  "ignore".~~ Fixed 2026-11-21** (`docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`):
+  the shared DRC runner reports the category as unchecked with a diagnostic, for every DRC caller.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

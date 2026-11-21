@@ -1145,6 +1145,10 @@ async fn handle_get_drc_violations(
         "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
         "categories_not_reported": report.missing_categories(),
         "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
+            // Present only when unconnected items are null because the
+            // project set that check to "ignore": an empty list then is not
+            // a routed board.
+            "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
         "filtered_count": filtered.len(),
         "severity_filter": severity_filter,
         "violations": filtered.iter().map(|v| json!({
