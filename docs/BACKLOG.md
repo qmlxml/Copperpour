@@ -82,14 +82,6 @@ Each entry names where it was found, what is wrong, and the condition that close
   including a `.konnect-export-*` folder in the user's output folder. On Windows the kill also
   reaches only the started process, so a wrapper's children would need a job object. Closing
   condition: the drop path waits as the timeout path does, and Windows kills the job.
-- **The ERC copy's library tables write the project folder unescaped, which only kicad-cli 10.0.8
-  and earlier read correctly** (review 2 of `docs/development/2026-11-21-02-ERC_on_a_copy.md`).
-  kicad-cli 10.0.8 reads table strings without unescaping, measured. KiCad's development branch
-  unescapes `\n`, `\r`, `\\` and `\"` since commit e54723e1d5 (2026-09-20,
-  `library_table_parser.cpp`), and which release first carries that change was not found. On such a
-  release, a Windows folder such as `C:\Users\x\new_board` would read back with a line break in it.
-  Closing condition: the folder escaped when the installed kicad-cli unescapes, chosen by its
-  version or by a measurement made once per server start, with a live test on each kind.
 - **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
   (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
   10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
@@ -99,9 +91,14 @@ Each entry names where it was found, what is wrong, and the condition that close
     exports; `get_schematic_view`; `snapshot_project`; `run_drc`, design review and the
     manufacturing tools (through DRC); and the PCB PNG render.
   - Several of these are reads.
-  - Done: `run_erc`, 2026-11-21 (`docs/development/2026-11-21-02-ERC_on_a_copy.md`). It runs on a
-    copy that also carries the library tables, with `${KIPRJMOD}` pointing at the project: without
-    them ERC reported 190 violations instead of 44 on pic_programmer.
+  - Decided for `run_erc`, 2026-11-21 (`docs/development/2026-11-21-02-ERC_on_a_copy.md`): it stays
+    on the project, as a named exception in `docs/RELIABILITY_CONTRACT.md`. A copy was built and
+    reviewed three times, and each review found another way ERC on the copy reported something
+    different from ERC on the project. ERC resolves library tables, model paths and text variables
+    against the folder of the file it is given, and there is no exact check per call to catch the
+    cases the copy misses. The netlist summary and the simulation keep their copies because each
+    call compares kicad-cli's own list of loaded sheets with the copy.
+  - For each remaining tool: a copy only with such an exact check, or a recorded decision.
   - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
     `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
 
