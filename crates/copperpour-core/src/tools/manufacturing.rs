@@ -236,7 +236,16 @@ async fn handle_export_manufacturing_package(
     let gerber_dir = output_dir.join("gerbers");
     tokio::fs::create_dir_all(&gerber_dir).await?;
     let gerber_layer_refs = gerber_layers.iter().map(String::as_str).collect::<Vec<_>>();
-    match cli::export_gerber(cli_path, &export_board, &gerber_dir, &gerber_layer_refs).await {
+    // On the JLCPCB snapshot kicad-cli may be killed on timeout; on the
+    // user's board it is left running, because a killed kicad-cli leaves the
+    // project's lock file behind.
+    let gerbers = if snapshot.is_some() {
+        cli::export_gerber_on_private_copy(cli_path, &export_board, &gerber_dir, &gerber_layer_refs)
+            .await
+    } else {
+        cli::export_gerber(cli_path, &export_board, &gerber_dir, &gerber_layer_refs).await
+    };
+    match gerbers {
         Ok(gerber_files) => {
             info!(files = gerber_files.len(), "[BETA] Gerber export succeeded");
             verified_paths.extend(gerber_files.iter().cloned());
@@ -259,7 +268,12 @@ async fn handle_export_manufacturing_package(
     //    made KiCad create a directory named drill.drl, so the package
     //    advertised a "drill" file that was really an empty-looking folder and
     //    the real Excellon output never appeared in the file list at all.
-    match cli::export_drill(cli_path, &export_board, &gerber_dir).await {
+    let drills = if snapshot.is_some() {
+        cli::export_drill_on_private_copy(cli_path, &export_board, &gerber_dir).await
+    } else {
+        cli::export_drill(cli_path, &export_board, &gerber_dir).await
+    };
+    match drills {
         Ok(drill_files) => {
             info!(files = drill_files.len(), "[BETA] Drill export succeeded");
             verified_paths.extend(drill_files.iter().cloned());
@@ -525,6 +539,9 @@ fn midpoint_failure(error: copperpour_ipc::IpcFailure) -> CallToolResult {
     }
 }
 
+/// `board` must be a private copy (the JLCPCB snapshot): kicad-cli is killed
+/// if it runs past its time limit, which on a user's project would leave the
+/// project's lock file behind.
 pub(super) async fn export_jlcpcb_cpl(
     cli_path: &str,
     board: &Path,
@@ -539,7 +556,10 @@ pub(super) async fn export_jlcpcb_cpl(
             .context("JLCPCB CPL output has no parent directory")?,
     )?;
     let native = staging.path().join("kicad-positions.csv");
-    cli::export_position_file_excluding_dnp(cli_path, board, &native, "csv", "mm", side).await?;
+    cli::export_position_file_excluding_dnp_on_private_copy(
+        cli_path, board, &native, "csv", "mm", side,
+    )
+    .await?;
     let source = tokio::fs::read_to_string(&native).await?;
     let policies = JlcpcbCorrectionPolicies::load(project_policy_path).await?;
     let (source, geometry) = jlcpcb_midpoints::convert_positions(&source, midpoints)?;

@@ -396,6 +396,45 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
     run_cli_owned(cli, args, timeout_dur, false).await
 }
 
+/// `path` as a kicad-cli argument. kicad-cli takes its arguments as text, so
+/// a path that is not valid UTF-8 is an error naming it rather than a panic
+/// or an empty argument (an empty `--output` would make kicad-cli write into
+/// the server's current folder).
+fn cli_arg(path: &Path) -> Result<&str> {
+    path.to_str().with_context(|| {
+        format!(
+            "the path {} is not valid UTF-8, which kicad-cli's arguments require",
+            path.display()
+        )
+    })
+}
+
+/// How one kicad-cli call is run: its time limit, and whether it is killed
+/// when it runs past it (only on a private copy; see [`run_cli_owned`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CliRun {
+    timeout: Duration,
+    kill_on_timeout: bool,
+}
+
+impl CliRun {
+    /// On the user's own files: left running past the limit, because a
+    /// killed kicad-cli leaves the project's lock file behind.
+    const ON_PROJECT: Self = Self {
+        timeout: LONG_TIMEOUT,
+        kill_on_timeout: false,
+    };
+    /// On a copy nothing of the user's depends on: killed past the limit.
+    pub(crate) const ON_PRIVATE_COPY: Self = Self {
+        timeout: LONG_TIMEOUT,
+        kill_on_timeout: true,
+    };
+}
+
+// Checked when compiling: only the private-copy run kills.
+const _: () =
+    assert!(!CliRun::ON_PROJECT.kill_on_timeout && CliRun::ON_PRIVATE_COPY.kill_on_timeout);
+
 /// How long a killed kicad-cli is waited for before the call returns.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
@@ -775,6 +814,100 @@ pub(crate) mod test_support {
             "kicad-cli (pid {}) still exists when the call returns",
             pid.trim()
         );
+    }
+
+    /// The three exports the manufacturing package runs on its JLCPCB
+    /// snapshot kill kicad-cli past the limit, and remove their staging
+    /// folder from the output folder: on Windows a running kicad-cli would
+    /// keep that folder from being removed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exports_on_a_private_copy_kill_a_timed_out_kicad_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+            "",
+        );
+        let cli = cli.to_str().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let run = CliRun {
+            timeout: Duration::from_millis(500),
+            kill_on_timeout: true,
+        };
+        let check = |name: &str, result: Result<()>, output_dir: &Path| {
+            let Err(error) = result else {
+                panic!("{name}: the fake kicad-cli sleeps past the limit");
+            };
+            assert!(
+                error.downcast_ref::<CliTimedOut>().is_some(),
+                "{name}: {error:#}"
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                "{name}: kicad-cli (pid {}) still exists",
+                pid.trim()
+            );
+            let left: Vec<_> = std::fs::read_dir(output_dir).unwrap().flatten().collect();
+            assert!(
+                left.is_empty(),
+                "{name}: left in the output folder: {left:?}"
+            );
+            std::fs::remove_file(&pid_file).unwrap();
+        };
+
+        let out = dir.path().join("gerbers");
+        std::fs::create_dir(&out).unwrap();
+        let result = export_gerber_with(cli, &board, &out, &["F.Cu"], run).await;
+        check("gerber", result.map(|_| ()), &out);
+
+        let out = dir.path().join("drill");
+        std::fs::create_dir(&out).unwrap();
+        let result = export_drill_with(cli, &board, &out, run).await;
+        check("drill", result.map(|_| ()), &out);
+
+        let out = dir.path().join("positions");
+        std::fs::create_dir(&out).unwrap();
+        let result = export_position_file_with_options(
+            cli,
+            &board,
+            &out.join("pos.csv"),
+            "csv",
+            "mm",
+            "both",
+            true,
+            run,
+        )
+        .await;
+        check("positions", result, &out);
+    }
+
+    /// kicad-cli takes its arguments as text. A board path that is not
+    /// valid UTF-8 is an error naming the path; it used to panic in
+    /// `run_drc`, and other exports passed an empty argument instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_that_is_not_utf8_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = noop_cli(dir.path());
+        let cli = cli.to_str().unwrap();
+        let board = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bo\xffard.kicad_pcb"));
+        let error = run_drc(cli, &board, false).await.unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let error = export_drill(cli, &board, &out).await.unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
     }
 
     #[test]
@@ -1163,11 +1296,7 @@ async fn run_drc_with(
     kill_on_timeout: bool,
 ) -> Result<DrcReport> {
     let out_path = pcb.with_extension("drc.json");
-    let args = drc_args(
-        out_path.to_str().unwrap(),
-        refill_zones,
-        pcb.to_str().unwrap(),
-    );
+    let args = drc_args(cli_arg(&out_path)?, refill_zones, cli_arg(pcb)?);
     let output = run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
 
     let json_str = tokio::fs::read_to_string(&out_path)
@@ -1411,11 +1540,7 @@ pub async fn export_schematic_svg(
     options: &SchematicSvgOptions<'_>,
 ) -> Result<PathBuf> {
     let staging = export_staging_dir(output_dir)?;
-    let args = schematic_svg_args(
-        staging.path().to_str().unwrap(),
-        schematic.to_str().unwrap(),
-        options,
-    );
+    let args = schematic_svg_args(cli_arg(staging.path())?, cli_arg(schematic)?, options);
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     let stem = schematic.file_stem().unwrap_or_default().to_string_lossy();
     let staged_root = staging.path().join(format!("{}.svg", stem));
@@ -1479,11 +1604,7 @@ pub async fn export_schematic_pdf(
             .file_name()
             .context("schematic PDF output has no file name")?,
     );
-    let args = schematic_pdf_args(
-        staged.to_str().unwrap(),
-        schematic.to_str().unwrap(),
-        options,
-    );
+    let args = schematic_pdf_args(cli_arg(&staged)?, cli_arg(schematic)?, options);
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     publish_verified_file(&staged, output, "schematic PDF").await?;
     Ok(())
@@ -1588,8 +1709,8 @@ async fn export_bom_with_options(
         .path()
         .join(output.file_name().context("BOM output has no file name")?);
     let args = bom_args_with_ref_range_delimiter(
-        staged.to_str().unwrap_or(""),
-        schematic.to_str().unwrap_or(""),
+        cli_arg(&staged)?,
+        cli_arg(schematic)?,
         options,
         ref_range_delimiter,
     );
@@ -1676,17 +1797,15 @@ pub(crate) async fn export_simulation_netlists(
     let kicad = directory.join("netlist.net");
     let spice = directory.join("netlist.cir");
     for (format, output) in [("kicadsexpr", &kicad), ("spice", &spice)] {
-        let output_arg = output.to_string_lossy();
-        let schematic_arg = schematic.to_string_lossy();
         let args = [
             "sch",
             "export",
             "netlist",
             "--output",
-            &output_arg,
+            cli_arg(output)?,
             "--format",
             format,
-            &schematic_arg,
+            cli_arg(schematic)?,
         ];
         run_cli_owned(cli, &args, timeout_dur, true).await?;
         verify_nonempty_file(output, "Netlist").await?;
@@ -1719,14 +1838,31 @@ pub async fn export_gerber(
     output_dir: &Path,
     layers: &[&str],
 ) -> Result<Vec<PathBuf>> {
+    export_gerber_with(cli, pcb, output_dir, layers, CliRun::ON_PROJECT).await
+}
+
+/// [`export_gerber`] of a board that is a private copy: kicad-cli is killed
+/// if it runs past its time limit.
+pub(crate) async fn export_gerber_on_private_copy(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    layers: &[&str],
+) -> Result<Vec<PathBuf>> {
+    export_gerber_with(cli, pcb, output_dir, layers, CliRun::ON_PRIVATE_COPY).await
+}
+
+async fn export_gerber_with(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    layers: &[&str],
+    run: CliRun,
+) -> Result<Vec<PathBuf>> {
     let staging = export_staging_dir(output_dir)?;
     let layers_csv = layers.join(",");
-    let args = gerber_args(
-        staging.path().to_str().unwrap_or(""),
-        pcb.to_str().unwrap_or(""),
-        &layers_csv,
-    );
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    let args = gerber_args(cli_arg(staging.path())?, cli_arg(pcb)?, &layers_csv);
+    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
 
     let board_stem = pcb.file_stem().unwrap_or_default().to_string_lossy();
     let mut files = Vec::new();
@@ -1818,10 +1954,29 @@ async fn drill_files_in(dir: &Path) -> Vec<PathBuf> {
 ///
 /// Returns the `.drl` files produced, sorted.
 pub async fn export_drill(cli: &str, pcb: &Path, output_dir: &Path) -> Result<Vec<PathBuf>> {
+    export_drill_with(cli, pcb, output_dir, CliRun::ON_PROJECT).await
+}
+
+/// [`export_drill`] of a board that is a private copy: kicad-cli is killed
+/// if it runs past its time limit.
+pub(crate) async fn export_drill_on_private_copy(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    export_drill_with(cli, pcb, output_dir, CliRun::ON_PRIVATE_COPY).await
+}
+
+async fn export_drill_with(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    run: CliRun,
+) -> Result<Vec<PathBuf>> {
     let staging = export_staging_dir(output_dir)?;
-    let dir_arg = drill_output_dir_arg(staging.path().to_str().unwrap_or(""));
-    let args = drill_args(&dir_arg, pcb.to_str().unwrap_or(""));
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    let dir_arg = drill_output_dir_arg(cli_arg(staging.path())?);
+    let args = drill_args(&dir_arg, cli_arg(pcb)?);
+    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
     let files = drill_files_in(staging.path()).await;
     if files.is_empty() {
         anyhow::bail!(
@@ -1881,10 +2036,10 @@ pub async fn export_pdf(
     );
     let args = single_file_pcb_export_args(
         "pdf",
-        staged.to_str().unwrap(),
+        cli_arg(&staged)?,
         layers,
         black_and_white,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     )?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_cli(cli, &args, LONG_TIMEOUT).await?;
@@ -1903,10 +2058,10 @@ pub async fn export_svg_pcb(
 ) -> Result<()> {
     let args = single_file_pcb_export_args(
         "svg",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         layers,
         black_and_white,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     )?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_cli(cli, &args, LONG_TIMEOUT).await?;
@@ -1952,12 +2107,7 @@ pub async fn export_3d(
     format: &str,
     include_unspecified: bool,
 ) -> Result<()> {
-    let args = export_3d_args(
-        pcb.to_str().unwrap(),
-        output.to_str().unwrap(),
-        format,
-        include_unspecified,
-    )?;
+    let args = export_3d_args(cli_arg(pcb)?, cli_arg(output)?, format, include_unspecified)?;
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
 }
@@ -2002,13 +2152,24 @@ pub async fn export_position_file(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, false).await
+    export_position_file_with_options(
+        cli,
+        pcb,
+        output,
+        format,
+        units,
+        side,
+        false,
+        CliRun::ON_PROJECT,
+    )
+    .await
 }
 
 /// Export a position file while asking KiCad to omit DNP footprints. Kept
 /// crate-private because this policy is currently specific to matched vendor
-/// assembly packages.
-pub(crate) async fn export_position_file_excluding_dnp(
+/// assembly packages, whose board is always a private copy (the JLCPCB
+/// snapshot), so kicad-cli is killed if it runs past its time limit.
+pub(crate) async fn export_position_file_excluding_dnp_on_private_copy(
     cli: &str,
     pcb: &Path,
     output: &Path,
@@ -2016,9 +2177,20 @@ pub(crate) async fn export_position_file_excluding_dnp(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, true).await
+    export_position_file_with_options(
+        cli,
+        pcb,
+        output,
+        format,
+        units,
+        side,
+        true,
+        CliRun::ON_PRIVATE_COPY,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn export_position_file_with_options(
     cli: &str,
     pcb: &Path,
@@ -2027,6 +2199,7 @@ async fn export_position_file_with_options(
     units: &str,
     side: &str,
     exclude_dnp: bool,
+    run: CliRun,
 ) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging.path().join(
@@ -2035,14 +2208,14 @@ async fn export_position_file_with_options(
             .context("position output has no file name")?,
     );
     let args = position_args(
-        staged.to_str().unwrap_or(""),
-        pcb.to_str().unwrap_or(""),
+        cli_arg(&staged)?,
+        cli_arg(pcb)?,
         format,
         units,
         side,
         exclude_dnp,
     );
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
     publish_verified_file(&staged, output, "position file").await?;
     Ok(())
 }
@@ -2054,8 +2227,8 @@ pub async fn export_ipcd356(cli: &str, pcb: &Path, output: &Path) -> Result<()> 
         "export",
         "ipcd356",
         "--output",
-        output.to_str().unwrap(),
-        pcb.to_str().unwrap(),
+        cli_arg(output)?,
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -2161,8 +2334,8 @@ const RESAVE_TIMEOUT: Duration = Duration::from_secs(120);
 /// KiCAD 10 rejects — #250). DXF differs in output shape only: one file per
 /// requested layer is written into `output_dir` (verified against KiCAD 10.0).
 pub async fn export_dxf(cli: &str, pcb: &Path, output_dir: &Path, layers: &[&str]) -> Result<()> {
-    let output_str = output_dir.to_str().unwrap();
-    let pcb_str = pcb.to_str().unwrap();
+    let output_str = cli_arg(output_dir)?;
+    let pcb_str = cli_arg(pcb)?;
     let layers_csv = layers.join(",");
 
     let mut args: Vec<&str> = vec!["pcb", "export", "dxf", "--output", output_str];
@@ -2184,8 +2357,8 @@ pub async fn export_gencad(cli: &str, pcb: &Path, output: &Path) -> Result<()> {
         "export",
         "gencad",
         "--output",
-        output.to_str().unwrap(),
-        pcb.to_str().unwrap(),
+        cli_arg(output)?,
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -2199,8 +2372,8 @@ pub async fn export_ipc2581(
     units: &str,
     compress: bool,
 ) -> Result<()> {
-    let output_str = output.to_str().unwrap();
-    let pcb_str = pcb.to_str().unwrap();
+    let output_str = cli_arg(output)?;
+    let pcb_str = cli_arg(pcb)?;
 
     let mut args: Vec<&str> = vec![
         "pcb", "export", "ipc2581", "--output", output_str, "--units", units,
@@ -2228,12 +2401,12 @@ pub async fn export_odb(
         "export",
         "odb",
         "--output",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         "--units",
         units,
         "--compression",
         compression,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -2268,12 +2441,12 @@ pub async fn render_pcb_png(
         "pcb",
         "render",
         "--output",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         "--width",
         &width_str,
         "--height",
         &height_str,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())

@@ -39,8 +39,10 @@ Each entry names where it was found, what is wrong, and the condition that close
   same handling in `run_drc`, or a decision that it is intended.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
-- **`run_drc` panics on a non-UTF-8 board path** (`pcb.to_str().unwrap()` in cli.rs; predates this
-  work). Closing condition: an error instead of a panic.
+- **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**
+  (`docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`): every kicad-cli call in
+  `cli.rs` now returns an error naming a path that is not valid UTF-8. Some exports used to pass an
+  empty argument instead, and the simulation netlist export passed a lossy copy of the path.
 
 ## kicad-cli processes (plan step 4)
 
@@ -48,9 +50,9 @@ Each entry names where it was found, what is wrong, and the condition that close
   timeout error. It is not killed on purpose, because a killed kicad-cli leaves the project's lock
   file behind. Closing condition: a bounded cleanup that kills it and removes only the lock it
   created, or the hung process reported outward.
-- **Manufacturing exports on a staged snapshot are not killed on timeout**
-  (`manufacturing.rs`, snapshot mode, through `run_cli`), although the snapshot is a private copy.
-  Same as Copperpour before this work. Closing condition: those calls use the private-copy runner.
+- **~~Manufacturing exports on a staged snapshot are not killed on timeout.~~ Fixed 2026-11-21**
+  (`docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`): the Gerber, drill and
+  JLCPCB position exports on the snapshot use the private-copy runner.
 - **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
   (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
   10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
