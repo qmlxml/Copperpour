@@ -11,7 +11,8 @@ result."
 ## Implementation
 
 - **New module `sheet_copy.rs`.** The walk and the copy move there from `tools/sch_export.rs`,
-  unchanged in behaviour for the netlist summary:
+  unchanged in behaviour for the netlist summary at this commit (reviews 2 and 3 later changed
+  the summary too; see the documentation review below):
   - `sheet_hierarchy`, `copy_hierarchy`, `sheet_reference`, `expand_text_variables` and
     `written_absolute`;
   - the limits on files and bytes.
@@ -36,7 +37,8 @@ result."
 
 Measured on kicad-cli 10.0.7, on complex_hierarchy with `ampli_ht.kicad_sch` made to contain
 itself: kicad-cli exits 0, prints the assertion "Recursion prevented in
-SCH_SHEET_LIST::BuildSheetList", and leaves the repeated sheet out (72 components). So the netlist
+SCH_SHEET_LIST::BuildSheetList", and leaves the repeated sheet out (72 components, against 68 on the unmodified demo in the
+netlist summary step; the sheet that names itself is loaded once, at its first place). So the netlist
 summary now reports cycles in a new warning, `sheet_files_cycle`. That warning is listed in
 `tool-directory.md` and in the unreleased migration note
 `docs/api-migrations/schematic-sheet-and-template-fixes.md`.
@@ -157,8 +159,11 @@ Control: with the redirect disabled, both unit tests failed, through the check a
 two snapshot live tests and the four summary live tests pass on kicad-cli 10.0.7.
 
 `linked_folders_are_judged_as_kicad_reads_them` now also checks that the sheet named by the
-resolved path is redirected. Since that sheet is copied, the copy keeps both spellings' folders
-below their common folder, and the copied root lies one level deeper.
+resolved path is redirected ("redirect": replacing an absolute sheet file name in the copy by the
+path of that sheet's copy). That sheet is copied under its resolved folder, `real`, while the root
+is copied under the folder the link names, `link`. The copy keeps each file's path below the
+deepest folder both share, so the copied root is at `link/top.kicad_sch` inside the copy, one level
+deeper than before.
 
 6. **The chain of sheets above each queued sheet was copied for every entry (low; crafted input).**
    Measured: 4.6 GB at depth 9,999, when each sheet also names one shared sheet.
@@ -168,7 +173,8 @@ below their common folder, and the copied root lies one level deeper.
 7. **The simulation's walk ran on an async worker thread with no time limit.** The netlist summary's
    walk had both.
    - Fixed: `inspect_design` runs the snapshot, the hash and the exclusion flags on a blocking
-     thread, under the same 300 s limit (`sheet_copy::WALK_TIMEOUT`, moved there from
+     thread, under the same 300 s limit (for `run_simulation`, the smaller of that limit and the
+     call's export budget) (`sheet_copy::WALK_TIMEOUT`, moved there from
      `sch_export.rs`).
    - Not tested: a test would wait 300 s.
 8. **The copy read each sheet again after the walk had checked it.** A sheet replaced in between by
@@ -178,7 +184,9 @@ below their common folder, and the copied root lies one level deeper.
 9. **Error messages and warning lists had no size limit (low; crafted input).** Measured: a 570 MB
    error message at depth 5,000.
    - Fixed: the lists of cycles, unresolved names and unread sheets keep 100 entries, and count the
-     rest in one more entry. A cycle names at most its last 20 sheets.
+     rest in one more entry. A cycle names at most 22 sheets: the 20 nearest above, the sheet, and
+     the sheet it repeats. The list of missing sheets is limited only by the 10,000-file limit, and
+     the snapshot's message naming them, and the list of differences from kicad-cli, are not cut.
    - Unresolved names are deduplicated.
 10. **The text rewrite cost grew with the number of redirected sheets.** Fixed by the redirect
     above, which scans each sheet once.
@@ -192,7 +200,7 @@ The reviewer found nothing in these areas:
 - two simulations of one project at once.
 
 Found while running the workspace tests after this pass:
-- **A flaky test.** `a_kill_on_timeout_reaches_the_children_of_a_wrapper`, from the kicad-cli
+- **A test that failed about once in 12 runs.** `a_kill_on_timeout_reaches_the_children_of_a_wrapper`, from the kicad-cli
   timeout step, failed about once in 12 runs. At the check, the killed child's `/proc` folder still
   existed, but its `stat` file could no longer be read: a process in the middle of exiting. The test
   took it for a running one.
@@ -216,7 +224,7 @@ pic_programmer with its sub-sheet named by an absolute path: the redirect change
 sees.
 - The SPICE deck is byte-identical between a run on the project and a run on the redirected copy.
 - The sheets' `(source …)` entries hold file names only.
-- Exclusion matching uses UUIDs, so it is unaffected.
+- Exclusion matching uses UUIDs, so it is unaffected (read from the code, not measured).
 
 Findings and fixes:
 1. **The simulation's `inputs_hash` changed on every run for a project with an absolute sheet
@@ -228,7 +236,9 @@ Findings and fixes:
 2. **kicad-cli 10.0.7 reads a `top_level_sheets` entry differently from the walk (medium; one
    measurement).**
    - With `sub/second.kicad_sch`, or an absolute path, kicad-cli loaded no second sheet, and listed
-     the root's parts twice (130 components). It appears to use only the file name, looked up in
+     the root's parts twice: 130 components, against 64 with the entry `second.kicad_sch`. The
+     reviewer's second sheet was the `power_rail` test schematic, as in the live test here; why
+     the doubled count is 130 here and 125 in the live test was not investigated. It appears to use only the file name, looked up in
      the project folder. The walk resolves the whole entry.
    - The simulation, unlike the summary, had no comparison with what kicad-cli loaded, so it would
      have run on the doubled netlist.
@@ -241,8 +251,8 @@ Findings and fixes:
    - The fake kicad-cli tests' project is renamed `rectifier.kicad_sch`, after the demo whose
      netlists the fake copies, so its netlist matches the snapshot.
 3. **The copied `.kicad_pro` is not rewritten.** A `top_level_sheets` entry holding the project's
-   absolute path survives into the copy. That is harmless only because kicad-cli 10.0.7 uses the
-   entry's file name (finding 2). If it ever read the whole path, the comparison of finding 2 would
+   absolute path survives into the copy. That is harmless because, in the one measurement of finding
+   2, kicad-cli 10.0.7 used only the entry's file name. If it ever read the whole path, the comparison of finding 2 would
    refuse the run.
 4. **The new refusals were all reported as `netlist_export_failed`, though kicad-cli never ran.**
    - Fixed: `SheetHierarchyInvalid` is a typed error, and `export_failure` maps it to a new reason,
@@ -251,8 +261,10 @@ Findings and fixes:
    - The reason is added to `docs/SIMULATION_PLAN.md`'s failure table and to the unreleased note
      `docs/api-migrations/simulation-toolset.md`.
    - The step log's earlier account was also too broad: a sheet that does not parse, and a name
-     that does not resolve, were refused before this change too. Only the 256 MB limit and the
-     clearer messages are new.
+     that does not resolve, were refused before this change too. New to the simulation are the
+     walk's limits (256 MB per sheet, 10,000 files, 1 GB in all, a project file over 16 MB or not
+     a regular file) and the clearer messages; sheet names with text variables went the other way,
+     and are now followed where the old code failed on them.
 5. **A walk timeout, and since the kicad-cli timeout step every kicad-cli timeout, got
    `netlist_export_failed`.** `export_failure` matched the text "kicad-cli timed out", which that
    step changed.
@@ -264,7 +276,8 @@ Findings and fixes:
 7. **A walk timeout left a temporary folder behind.** The folder was created outside the blocking
    task, and was then recreated by the abandoned thread. Fixed: it is created and owned inside the
    task, as the summary does.
-8. **Abandoned blocking threads were neither reported nor counted (Rule B).** Each walk blocked on a
+8. **Abandoned blocking threads were neither reported nor counted** (Rule B: a state whose only
+   exit is a person must be reported outward or limited in time). Each walk blocked on a
    share that does not answer holds one of tokio's 512 blocking threads, which other tools need.
    - Fixed: both tools run their walk through `sheet_copy::run_walk`. It counts walks until their
      thread ends, refuses a new walk while 8 are still running, and says why. Its timeout message
@@ -276,12 +289,13 @@ Findings and fixes:
    - The `check_simulation_readiness` row of `tool-directory.md` says that it refuses what the
      summary only warns about.
    - This log records that fix pass 2 replaced fix pass 1's text replacement.
-10. **Rule A.**
+10. **Rule A** (a test that asserts an action is not taken must say why, and name the state in which
+    not acting would be wrong).
     - `every_spelling_of_an_absolute_sheet_name_is_redirected`,
       `linked_folders_are_judged_as_kicad_reads_them` and
       `a_reused_sheet_is_copied_once_without_being_a_cycle` now name the state in which not acting
       would be wrong, and the test covering it.
-    - The summary's absolute-sheet test now pins `in_place`.
+    - The summary's absolute-sheet test now asserts the value of `in_place`.
 
 ## As shipped, against the backlog item
 
@@ -290,7 +304,8 @@ Planned: "one shared hierarchy walk, with the simulation's stricter refusals app
 Shipped:
 - **One walk.** `sheet_copy.rs` is the one walk and copy for the hierarchy netlist summary and the
   simulation's snapshot. It covers the project's top-level sheets, text variables, paths as written,
-  cycles, and bounded memory and lists.
+  cycles, bounded memory, and the lists of cycles, unresolved names and unread sheets cut at 100
+  entries.
 - **The simulation refuses what the summary only reports:** missing, unreadable, unresolvable and
   cyclic sheets, and sheets outside the project. The reason is `sheet_hierarchy_invalid` or
   `sheet_outside_project`.
@@ -318,3 +333,45 @@ Commits:
 Gate (`logs/gate-shared-sheet-walk.summary`): 3,856 passed, 0 failed, 120 ignored, `home-untouched`
 PASS. `scripts/run_live_tests.sh all` on kicad-cli 10.0.7 with the system's libngspice: 50 of 50
 simulation live tests, and 9 of 9 DRC, summary and snapshot live tests.
+
+## Documentation review and fixes
+
+An independent reviewer checked the claims against the code, the commits, the gate summary and the
+live test logs.
+
+Confirmed:
+- commit hashes, totals and names;
+- the limits and the reason codes;
+- `sheet_files_cycle` across the documents.
+
+Fixed in code: the walk's limits stopped it with a plain error, so `run_simulation` reported them
+as `netlist_export_failed`. These limits are more than 10,000 files, more than 1 GB in all, and a
+project file over 16 MB or not a regular file. They are now `SheetHierarchyInvalid`, so
+`sheet_hierarchy_invalid`.
+
+Corrected in the documents:
+- **`tool-directory.md`.** The row for `check_simulation_readiness` gave it reason codes. It
+  reports a failed `netlist_export` check with the problem in its detail text instead. The codes
+  belong to `run_simulation`, whose row now states them.
+- **`docs/api-migrations/simulation-toolset.md`.** The sentence on `sheet_hierarchy_invalid` is
+  scoped to `run_simulation`. It now also lists a copy still naming a project sheet, and the
+  walk's limits.
+- **`docs/SIMULATION_PLAN.md`.**
+  - The snapshot paragraph named a function that does not exist, `cli::export_spice_netlist`. It
+    now names `snapshot::take_snapshot` and `cli::export_simulation_netlists`.
+  - It now says that every sheet read is copied, that absolute references are replaced by relative
+    paths to the copies, and that a difference from kicad-cli's list of loaded sheets is refused.
+  - The failure table row lists every case.
+- **`docs/api-migrations/schematic-sheet-and-template-fixes.md`.** It records the summary's 100-entry
+  lists and its refusal while 8 earlier walks run.
+- **`docs/BACKLOG.md`.** The closed item keeps its original text struck through, says which second
+  sheet the 64 and 125 counts used, and answers each difference read from the code.
+- **This log.**
+  - The 72 components have their baseline.
+  - The 130-component measurement is attributed.
+  - The cycle chain is described as up to 22 sheets, and the lists that are cut are named.
+  - Measured and read are marked apart.
+  - The link-test paragraph explains which folders the copy keeps.
+  - Rule A and Rule B are stated, and "redirect" is defined.
+  - The netlist summary is no longer called unchanged after reviews 2 and 3.
+- **The deep-walk test comment** cites both memory figures.

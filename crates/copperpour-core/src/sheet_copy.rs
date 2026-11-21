@@ -118,8 +118,9 @@ pub(crate) enum WalkFailure {
     TooManyRunning { running: usize },
 }
 
-/// A sheet hierarchy the simulation will not run on; the netlist summary
-/// reports the same problems as warnings.
+/// A sheet hierarchy the simulation will not run on. The netlist summary
+/// reports the walk's problems as warnings, apart from its limits (files,
+/// bytes, the project file), which stop both tools with this error.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SheetHierarchyInvalid(pub String);
@@ -187,14 +188,20 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     // device would fill memory.
     let project: serde_json::Value = match std::fs::metadata(&project_file) {
         Err(_) => serde_json::Value::Null,
-        Ok(metadata) if !metadata.is_file() => anyhow::bail!(
-            "the project file {} is not a regular file",
-            project_file.display()
-        ),
-        Ok(metadata) if metadata.len() > MAX_PROJECT_FILE_BYTES => anyhow::bail!(
-            "the project file {} is larger than {MAX_PROJECT_FILE_BYTES} bytes",
-            project_file.display()
-        ),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(SheetHierarchyInvalid(format!(
+                "the project file {} is not a regular file",
+                project_file.display()
+            ))
+            .into())
+        }
+        Ok(metadata) if metadata.len() > MAX_PROJECT_FILE_BYTES => {
+            return Err(SheetHierarchyInvalid(format!(
+                "the project file {} is larger than {MAX_PROJECT_FILE_BYTES} bytes",
+                project_file.display()
+            ))
+            .into())
+        }
         Ok(_) => match std::fs::read_to_string(&project_file)
             .map_err(|error| error.to_string())
             .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
@@ -282,11 +289,12 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
                 .insert(name.to_string_lossy().into_owned());
         }
         if seen.len() > MAX_SHEET_FILES {
-            anyhow::bail!(
+            return Err(SheetHierarchyInvalid(format!(
                 "more than {MAX_SHEET_FILES} sheet files are reachable from {}; a symbolic \
                  link that names its own folder makes the paths grow with each level",
                 root.display()
-            );
+            ))
+            .into());
         }
         let metadata = match std::fs::metadata(&file) {
             Ok(metadata) if metadata.is_file() => metadata,
@@ -304,10 +312,11 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
         }
         bytes_read += metadata.len();
         if bytes_read > MAX_WALK_BYTES {
-            anyhow::bail!(
+            return Err(SheetHierarchyInvalid(format!(
                 "the sheet files reachable from {} hold more than {MAX_WALK_BYTES} bytes",
                 root.display()
-            );
+            ))
+            .into());
         }
         // Read directly rather than through `read_schematic`, whose shared
         // lock lives in Copperpour's state folder: a failure there would

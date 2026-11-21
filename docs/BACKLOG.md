@@ -142,16 +142,24 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **Between the include size check and the read a file could be swapped** past the 64 MiB inline
   limit. Closing condition: read with a bound instead of checking first.
 - **~~The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
-  differently from the netlist summary's walk.~~ Fixed 2026-11-21**
-  (`docs/development/2026-11-21-01-Shared_sheet_walk.md`). Both now use one walk,
-  `sheet_copy::sheet_hierarchy`, which handles the project's top-level sheets, text variables and
-  paths as written. The simulation refuses what the summary only reports:
-  - missing, unreadable or unresolvable sheets;
-  - cycles;
-  - sheets outside the project folder.
+  differently from the netlist summary's walk (review 3 of
+  `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`). Measured on pic_programmer with a
+  second top-level sheet listed in the project file: the copy omits that sheet while copying the
+  project file that lists it. kicad-cli gave 130 components, with the root sheet's parts listed
+  twice, against 68 on a copy holding every sheet. The SPICE deck then holds both `U1` and `U1#1`.
+  By reading, it also does not expand text variables in sheet file names, copies a file reached
+  through a linked folder under its resolved path, refuses `../` sheets, and fails on a missing
+  sheet.~~ Fixed 2026-11-21** (`docs/development/2026-11-21-01-Shared_sheet_walk.md`). Both now use
+  one walk, `sheet_copy::sheet_hierarchy`, and the simulation also compares its sheets with the
+  ones kicad-cli says it loaded. On the four differences:
+  - text variables are expanded;
+  - a file reached through a linked folder is copied under the path the sheet names, and judged
+    inside the project by either its written or its resolved path;
+  - a `../` sheet is still refused when it is outside the project, by design;
+  - a missing sheet is refused, as before.
 
-  Measured with pic_programmer plus a second top-level sheet: 64 components on both the project
-  and the copy. With the top-level sheets switched off, the copy gave 125.
+  Measured with the `power_rail` test schematic as the second sheet: 64 components on the project
+  and on the copy; with the top-level sheets switched off, the copy gave 125.
 
 - **With a root schematic that is a symbolic link to a file in another folder, the simulation
   rewrites `Sim.Library` paths against the linked file's folder**, while the sheets and the project

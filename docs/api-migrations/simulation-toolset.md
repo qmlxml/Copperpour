@@ -3,7 +3,7 @@
 New toolset `simulation` with two tools: `check_simulation_readiness` (reports whether a schematic
 can be simulated, and why not, without running it) and `run_simulation` (runs one analysis in an
 isolated `copperpour sim-worker` process with ngspice and returns compact results in the shared
-`outcome` envelope). New error kind `simulation_failed`, with `stage` and `reason`. A sheet that is missing, unreadable, named in a way that cannot be resolved, part of a cycle, or different from the sheets kicad-cli loaded is refused with `reason: sheet_hierarchy_invalid`.
+`outcome` envelope). New error kind `simulation_failed`, with `stage` and `reason`. `run_simulation` refuses with `reason: sheet_hierarchy_invalid` a sheet that is missing, unreadable, named in a way that cannot be resolved, part of a cycle, or different from the sheets kicad-cli loaded; a copied sheet that still names a project sheet; and a design past the walk's limits (10,000 sheet files, 1 GB of sheets, a project file over 16 MB or not a regular file). `check_simulation_readiness` reports the same problems as a failed `netlist_export` check.
 `get_installation_info` gains an `ngspice` block (library path, version, code models). New
 configuration keys: `ngspice_library`, `ngspice_code_models_dir`, `ngspice_allow_digital_models`
 and `ngspice_model_dirs`. A stopped run's `stopped` object may carry `node` (ngspice 44) or

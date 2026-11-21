@@ -31,6 +31,10 @@
   - `not_the_project_root`: the file given is not the project's root schematic and was summarised
     as if it were.
 
+  The `items` of `sheet_files_unread`, `sheet_file_names_unresolved` and `sheet_files_cycle` stop at
+  100 entries, followed by one "and N more" entry. The call is refused while 8 earlier reads of
+  sheet files are still running (blocked, for example, on a network share that does not answer).
+
   A project file that is not a regular file or is larger than 16 MB is refused with an error, as is
   a design that reaches more than 10,000 sheet files, whose sheet files hold more than 1 GB in all,
   or whose sheets cannot be read and copied within 300 s.
