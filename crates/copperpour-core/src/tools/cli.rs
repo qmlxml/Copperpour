@@ -1274,10 +1274,25 @@ pub async fn run_erc(cli: &str, schematic: &Path) -> Result<ErcReport> {
     run_erc_with_temp_root(cli, schematic, None).await
 }
 
+/// [`run_erc`] on a private copy of a schematic, whose timeout error
+/// therefore says nothing about the user's project (see [`run_cli_owned`]).
+pub(crate) async fn run_erc_on_private_copy(cli: &str, schematic: &Path) -> Result<ErcReport> {
+    run_erc_in(cli, schematic, None, true).await
+}
+
 async fn run_erc_with_temp_root(
     cli: &str,
     schematic: &Path,
     temp_root: Option<&Path>,
+) -> Result<ErcReport> {
+    run_erc_in(cli, schematic, temp_root, false).await
+}
+
+async fn run_erc_in(
+    cli: &str,
+    schematic: &Path,
+    temp_root: Option<&Path>,
+    on_private_copy: bool,
 ) -> Result<ErcReport> {
     let report_dir = match temp_root {
         Some(root) => tempfile::Builder::new()
@@ -1302,7 +1317,7 @@ async fn run_erc_with_temp_root(
             "mm",
             cli_arg(schematic)?,
         ];
-        run_cli(cli, &args, LONG_TIMEOUT).await?;
+        run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
 
         let json_str = tokio::fs::read_to_string(&out_path)
             .await

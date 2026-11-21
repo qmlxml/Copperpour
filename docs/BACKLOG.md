@@ -91,6 +91,9 @@ Each entry names where it was found, what is wrong, and the condition that close
     exports; `get_schematic_view`; `snapshot_project`; `run_drc`, design review and the
     manufacturing tools (through DRC); and the PCB PNG render.
   - Several of these are reads.
+  - Done: `run_erc`, 2026-11-21 (`docs/development/2026-11-21-02-ERC_on_a_copy.md`). It runs on a
+    copy that also carries the library tables, with `${KIPRJMOD}` pointing at the project: without
+    them ERC reported 190 violations instead of 44 on pic_programmer.
   - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
     `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
 

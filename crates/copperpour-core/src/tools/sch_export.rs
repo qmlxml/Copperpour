@@ -1054,7 +1054,41 @@ async fn handle_run_erc(
         ));
     }
 
-    let report = cli::run_erc(&ctx.config.kicad_cli, &sch_path).await?;
+    // kicad-cli runs on a copy: on the project itself it creates
+    // `<project>.kicad_prl` there (measured on kicad-cli 10.0.7), and this
+    // tool only reads. The copy carries the project's library tables, with
+    // `${KIPRJMOD}` pointing at the project, so ERC finds the project's
+    // libraries: with them its report on pic_programmer and
+    // royalblue54L_feather equals the one on the project, violation for
+    // violation (kicad-cli 10.0.8).
+    let root = sch_path.clone();
+    let copied = run_walk(move || {
+        let staging = tempfile::Builder::new()
+            .prefix("copperpour-erc-")
+            .tempdir()?;
+        let hierarchy = sheet_hierarchy(&root)?;
+        let copied_root = copy_hierarchy(&root, &hierarchy, &staging.path().join("project"), None)?;
+        let project_dir = crate::sheet_copy::written_absolute(&root)?
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let copy_dir = copied_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        crate::sheet_copy::copy_library_tables(&project_dir, &copy_dir)?;
+        Ok((staging, copied_root))
+    })
+    .await;
+    let (_staging, copied_root) = match copied {
+        Ok(copied) => copied,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "Could not copy the schematic for kicad-cli, so ERC did not run: {error:#}"
+            )))
+        }
+    };
+    let report = cli::run_erc_on_private_copy(&ctx.config.kicad_cli, &copied_root).await?;
     let response = erc_response(&report, min_severity);
 
     // Optionally write the report to a file. The whole response goes in, not
@@ -3199,6 +3233,180 @@ mod tests {
             crate::mcp::error::extract_error_kind(&result).as_deref(),
             Some("conflict")
         );
+    }
+}
+
+#[cfg(test)]
+mod erc_copy_tests {
+    use super::*;
+    use crate::tools::ServerConfig;
+    use std::sync::Arc;
+
+    fn ctx(cli: &Path) -> ToolContext {
+        ToolContext::new(
+            ServerConfig {
+                kicad_cli: cli.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        serde_json::from_str(text).unwrap_or_else(|_| json!({ "text": text }))
+    }
+
+    /// `run_erc` used to run kicad-cli on the project, which creates
+    /// `<project>.kicad_prl` there. The fake kicad-cli does the same, records
+    /// the file it was given, and checks that the project's library table is
+    /// beside it with `${KIPRJMOD}` pointing at the project.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn erc_runs_on_a_copy_that_carries_the_library_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("top.kicad_sch"),
+            "(kicad_sch (version 20250114) (generator \"eeschema\") \
+             (uuid \"00000000-0000-0000-0000-000000000001\") (paper \"A4\"))",
+        )
+        .unwrap();
+        std::fs::write(project.join("top.kicad_pro"), "{}").unwrap();
+        std::fs::write(
+            project.join("sym-lib-table"),
+            "(sym_lib_table (lib (name \"p\")(type \"KiCad\")(uri \"${KIPRJMOD}/p.kicad_sym\")))",
+        )
+        .unwrap();
+        let record = tmp.path().join("input");
+        let table = tmp.path().join("table");
+        // Arguments: sch erc --output <out> --format json --units mm <input>.
+        let fake = cli::test_support::write_script(
+            tmp.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$9\" > \"{}\"\n\
+                 cp \"$(dirname \"$9\")/sym-lib-table\" \"{}\"\n\
+                 : > \"${{9%.kicad_sch}}.kicad_prl\"\n\
+                 printf '%s' '{{\"kicad_version\":\"10.0.8\",\"coordinate_units\":\"mm\",\"sheets\":[{{\"path\":\"/\",\"violations\":[]}}]}}' > \"$4\"\n",
+                record.display(),
+                table.display()
+            ),
+            "",
+        );
+        let before: Vec<_> = std::fs::read_dir(&project)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let result = handle_run_erc(
+            &json!({ "schematic": project.join("top.kicad_sch") }),
+            &ctx(&fake),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{}", body(&result));
+        let after: Vec<_> = std::fs::read_dir(&project)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before.len(), after.len(), "the project gained a file");
+        let input = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+        assert!(!input.starts_with(&project), "{}", input.display());
+        let copied_table = std::fs::read_to_string(&table).unwrap();
+        let live = project.to_string_lossy().replace('\\', "/");
+        assert!(
+            copied_table.contains(&format!("{live}/p.kicad_sym")),
+            "{copied_table}"
+        );
+        assert!(!copied_table.contains("KIPRJMOD"), "{copied_table}");
+    }
+
+    #[test]
+    fn both_spellings_of_kiprjmod_are_rewritten_and_a_missing_table_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let copy = tmp.path().join("c");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(
+            project.join("fp-lib-table"),
+            "(fp_lib_table (lib (uri \"${KIPRJMOD}/a.pretty\")) (lib (uri \"$(KIPRJMOD)/b.pretty\")))",
+        )
+        .unwrap();
+        crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
+        let text = std::fs::read_to_string(copy.join("fp-lib-table")).unwrap();
+        assert!(!text.contains("KIPRJMOD"), "{text}");
+        assert_eq!(
+            text.matches(&*project.to_string_lossy().replace('\\', "/"))
+                .count(),
+            2
+        );
+        assert!(!copy.join("sym-lib-table").exists());
+    }
+
+    /// ERC through the tool, on a copy, gives the report kicad-cli gives on
+    /// the project itself, violation for violation, and leaves the project
+    /// unchanged.
+    ///
+    ///     KICAD_DEMOS=... cargo test -p copperpour-core --lib erc_live -- --ignored
+    #[tokio::test]
+    #[ignore = "needs kicad-cli and KICAD_DEMOS"]
+    async fn erc_live_on_a_copy_matches_the_project() {
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    copy_tree(&path, &to.join(entry.file_name()));
+                } else {
+                    std::fs::copy(&path, to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        let demos = PathBuf::from(std::env::var_os("KICAD_DEMOS").unwrap());
+        let cli_path = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
+        for (demo, root) in [
+            ("pic_programmer", "pic_programmer.kicad_sch"),
+            ("royalblue54L_feather", "RoyalBlue54L-Feather.kicad_sch"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("project");
+            copy_tree(&demos.join(demo), &project);
+            let _ = std::fs::remove_file(project.join(root).with_extension("kicad_prl"));
+            let before: Vec<_> = std::fs::read_dir(&project)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            let result = handle_run_erc(
+                &json!({ "schematic": project.join(root), "severity": "warning" }),
+                &ctx(Path::new(&cli_path)),
+            )
+            .await
+            .unwrap();
+            assert!(!result.is_error, "{demo}: {}", body(&result));
+            let after: Vec<_> = std::fs::read_dir(&project)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(
+                before.len(),
+                after.len(),
+                "{demo}: the project gained a file"
+            );
+            let direct = cli::run_erc(&cli_path, &project.join(root)).await.unwrap();
+            assert_eq!(
+                body(&result),
+                erc_response(&direct, "warning"),
+                "{demo}: the report on the copy differs"
+            );
+        }
     }
 }
 
