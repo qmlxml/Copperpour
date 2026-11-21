@@ -24,11 +24,12 @@ use std::path::{Path, PathBuf};
 ///   sheets resolved against each.
 pub(crate) struct SheetHierarchy {
     /// Files to copy, with their absolute paths as written. A file reached
-    /// through an absolute sheet path is not listed: the copy names it by
-    /// the same absolute path, so kicad-cli reads it where it is.
+    /// only through an absolute sheet path is not listed: the copy names it
+    /// by the same absolute path, so kicad-cli reads it where it is.
     pub(crate) copied: Vec<PathBuf>,
-    /// Files reached only through an absolute sheet path, which kicad-cli
-    /// reads where they are.
+    /// Files reached only through an absolute sheet path (or below one),
+    /// which kicad-cli reads where they are. A file also reached through a
+    /// relative path is in `copied` alone.
     pub(crate) in_place: Vec<PathBuf>,
     /// Sheets that name a sheet containing them, with the path of sheets
     /// that leads there; the repeated sheet is not followed again.
@@ -251,6 +252,12 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     hierarchy.missing.dedup();
     hierarchy.in_place.sort();
     hierarchy.in_place.dedup();
+    let copied = &hierarchy.copied;
+    hierarchy.in_place.retain(|file| !copied.contains(file));
+    // The same chain is found twice when its sheets are walked both as
+    // copied and as read in place.
+    hierarchy.cycles.sort();
+    hierarchy.cycles.dedup();
     Ok(hierarchy)
 }
 

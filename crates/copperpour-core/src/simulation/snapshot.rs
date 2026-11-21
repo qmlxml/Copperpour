@@ -3,7 +3,9 @@
 //! `kicad-cli` takes a project lock on every run, strands it if killed, and on
 //! Windows holds sheets open without write sharing. Running it on a copy keeps
 //! all of that out of the user's project. The copy holds only the sheets and
-//! the `.kicad_pro`; KiCad needs no `sym-lib-table` to export a netlist.
+//! the `.kicad_pro`; KiCad needs no `sym-lib-table` to export a netlist. A
+//! sheet named by an absolute path inside the project is copied too, and the
+//! copy names it there; one outside the project is refused.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -75,17 +77,25 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
             list(&hierarchy.cycles)
         );
     }
-    // Compared as written, as the walk lists them: a project reached through
-    // a symbolic link is still its own folder.
+    // Compared as written, as the walk lists them, so a sub-folder that is a
+    // link to elsewhere is still part of the project; and resolved, so a sheet
+    // named by the project's resolved path is too when the project was
+    // opened through a link.
     let root_dir = written_absolute(root)?
         .parent()
         .context("schematic has no parent folder")?
         .to_path_buf();
+    let inside = |sheet: &Path| {
+        sheet.starts_with(&root_dir)
+            || sheet
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(&project_dir))
+    };
     if let Some(sheet) = hierarchy
         .copied
         .iter()
         .chain(&hierarchy.in_place)
-        .find(|sheet| !sheet.starts_with(&root_dir))
+        .find(|sheet| !inside(sheet))
     {
         return Err(SheetOutsideProject {
             sheet: sheet.clone(),
@@ -94,10 +104,52 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
         .into());
     }
 
-    let rewrite = |source: &str| absolute_sim_libraries(source, &written_dir);
+    // A sheet named by an absolute path inside the project is copied too, and
+    // the reference to it in the copy is pointed at the copy: otherwise
+    // kicad-cli reads the project's file, whose relative `Sim.Library` values
+    // were never rewritten, and the snapshot's hash and its
+    // exclude-from-simulation flags miss that sheet. A reference spelled
+    // differently from the resolved path (with `..` or a text variable) is
+    // left as written, and kicad-cli then reads the project's file.
+    let mut hierarchy = hierarchy;
+    let (moved, elsewhere): (Vec<PathBuf>, Vec<PathBuf>) = hierarchy
+        .in_place
+        .drain(..)
+        .partition(|sheet| sheet.starts_with(&root_dir));
+    let mut locks_present = Vec::new();
+    for sheet in hierarchy.copied.iter().chain(&moved).chain(&elsewhere) {
+        if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
+            if lock.exists() {
+                locks_present.push(lock);
+            }
+        }
+    }
+    let redirect: Vec<(String, String)> = moved
+        .iter()
+        .filter_map(|sheet| {
+            let relative = sheet.strip_prefix(&root_dir).ok()?;
+            Some((
+                escape(&sheet.to_string_lossy()),
+                escape(&into.join(relative).to_string_lossy()),
+            ))
+        })
+        .collect();
+    hierarchy.copied.extend(moved);
+    hierarchy.in_place = elsewhere;
+    let rewrite = |source: &str| {
+        let mut text = absolute_sim_libraries(source, &written_dir);
+        for (from, to) in &redirect {
+            for property in ["Sheetfile", "Sheet file"] {
+                text = text.replace(
+                    &format!("(property \"{property}\" \"{from}\""),
+                    &format!("(property \"{property}\" \"{to}\""),
+                );
+            }
+        }
+        text
+    };
     let root_sheet = copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
 
-    let mut locks_present = Vec::new();
     for sheet in hierarchy.copied.iter().chain(&hierarchy.in_place) {
         if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
             if lock.exists() {
@@ -113,6 +165,8 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
             locks_present.push(lock);
         }
     }
+    locks_present.sort();
+    locks_present.dedup();
 
     Ok(Snapshot {
         root_sheet,
@@ -389,8 +443,10 @@ mod tests {
     /// A project listing several top-level sheets: eeschema loads them all
     /// when the root is one of them, so the snapshot copies them all. Before,
     /// it copied only the root's sub-sheets beside a project file listing the
-    /// others, and kicad-cli listed the root's parts twice (130 components
-    /// instead of 68 on pic_programmer, measured on kicad-cli 10.0.7).
+    /// others, and kicad-cli listed the root's parts twice (on pic_programmer
+    /// with the `power_rail` test schematic as the second sheet, 125
+    /// components instead of 64, measured on kicad-cli 10.0.7; see the live
+    /// test below).
     #[test]
     fn every_top_level_sheet_the_project_lists_is_copied() {
         let project = tempfile::tempdir().unwrap();
@@ -460,6 +516,185 @@ mod tests {
             error.downcast_ref::<SheetOutsideProject>().is_some(),
             "{error:#}"
         );
+    }
+
+    /// A sheet named by an absolute path inside the project is copied with
+    /// the sheets below it, and the copy names the copy, so kicad-cli, the
+    /// hash and the exclusion flags all read the snapshot.
+    #[test]
+    fn an_absolute_sheet_inside_the_project_is_copied_and_named_in_the_copy() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("sub")).unwrap();
+        let child = project.path().join("sub/a.kicad_sch");
+        std::fs::write(&child, sheet(&[("B", "b.kicad_sch")])).unwrap();
+        std::fs::write(project.path().join("sub/b.kicad_sch"), sheet(&[])).unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("A", &child.to_string_lossy())])).unwrap();
+        let snapshot = take_snapshot(&root, out.path()).unwrap();
+        assert!(out.path().join("sub/a.kicad_sch").is_file());
+        assert!(out.path().join("sub/b.kicad_sch").is_file());
+        let copied_root = std::fs::read_to_string(&snapshot.root_sheet).unwrap();
+        let copy = escape(&out.path().join("sub/a.kicad_sch").to_string_lossy());
+        assert!(copied_root.contains(&copy), "{copied_root}");
+        assert!(!copied_root.contains(&escape(&child.to_string_lossy())));
+    }
+
+    #[test]
+    fn a_sheet_that_names_itself_is_an_error() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("Self", "top.kicad_sch")])).unwrap();
+        let error = take_snapshot(&root, out.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+    }
+
+    /// A cycle below a second top-level sheet is found too: each top-level
+    /// sheet starts a chain of its own.
+    #[test]
+    fn a_cycle_below_a_second_top_level_sheet_is_an_error() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[])).unwrap();
+        std::fs::write(
+            project.path().join("second.kicad_sch"),
+            sheet(&[("C", "c.kicad_sch")]),
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("c.kicad_sch"),
+            sheet(&[("S", "second.kicad_sch")]),
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("top.kicad_pro"),
+            r#"{"schematic":{"top_level_sheets":[{"filename":"top.kicad_sch"},{"filename":"second.kicad_sch"}]}}"#,
+        )
+        .unwrap();
+        let error = take_snapshot(&root, out.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+    }
+
+    /// A sub-sheet's editor lock is disclosed, as the root's is.
+    #[test]
+    fn a_sub_sheet_lock_is_disclosed() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("C", "child.kicad_sch")])).unwrap();
+        std::fs::write(project.path().join("child.kicad_sch"), sheet(&[])).unwrap();
+        std::fs::write(project.path().join("~child.kicad_sch.lck"), "{}").unwrap();
+        let snapshot = take_snapshot(&root, out.path()).unwrap();
+        assert_eq!(
+            snapshot.locks_present,
+            vec![project.path().join("~child.kicad_sch.lck")]
+        );
+    }
+
+    /// Paths are compared as written, so a sub-folder that is a link to a
+    /// folder elsewhere is part of the project, as KiCad reads it; and as
+    /// resolved, so a project opened through a link still owns a sheet named
+    /// by its resolved path.
+    #[cfg(unix)]
+    #[test]
+    fn linked_folders_are_judged_as_kicad_reads_them() {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("ext.kicad_sch"), sheet(&[])).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, real.join("sub")).unwrap();
+        let named = real.join("named.kicad_sch");
+        std::fs::write(&named, sheet(&[])).unwrap();
+        std::fs::write(
+            real.join("top.kicad_sch"),
+            sheet(&[("E", "sub/ext.kicad_sch"), ("N", &named.to_string_lossy())]),
+        )
+        .unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        take_snapshot(&link.join("top.kicad_sch"), out.path()).unwrap();
+        assert!(out.path().join("sub/ext.kicad_sch").is_file());
+    }
+
+    /// pic_programmer with its sub-sheet named by an absolute path: the
+    /// snapshot's export has the parts kicad-cli gives on the project, read
+    /// from the copy, and the project folder gains nothing.
+    ///
+    ///     KICAD_DEMOS=... cargo test -p copperpour-core --lib snapshot_live -- --ignored
+    #[tokio::test]
+    #[ignore = "needs kicad-cli and KICAD_DEMOS"]
+    async fn snapshot_live_reads_an_absolute_sub_sheet_from_the_copy() {
+        let demos = PathBuf::from(std::env::var_os("KICAD_DEMOS").unwrap());
+        let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        for entry in std::fs::read_dir(demos.join("pic_programmer"))
+            .unwrap()
+            .flatten()
+        {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), project.join(entry.file_name())).unwrap();
+            }
+        }
+        let root = project.join("pic_programmer.kicad_sch");
+        let absolute = project.join("pic_sockets.kicad_sch");
+        let text = std::fs::read_to_string(&root).unwrap();
+        std::fs::write(
+            &root,
+            text.replace(
+                "\"Sheetfile\" \"pic_sockets.kicad_sch\"",
+                &format!("\"Sheetfile\" \"{}\"", escape(&absolute.to_string_lossy())),
+            ),
+        )
+        .unwrap();
+        let count =
+            |netlist: &str| netlist.matches("(comp ").count() + netlist.matches("(comp\n").count();
+        let direct = tmp.path().join("direct");
+        std::fs::create_dir(&direct).unwrap();
+        let on_project = crate::tools::cli::export_simulation_netlists(
+            &cli,
+            &root,
+            &direct,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(project.join("pic_programmer.kicad_prl"));
+        let before: Vec<_> = std::fs::read_dir(&project)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let snapshot = take_snapshot(&root, &copy).unwrap();
+        let after: Vec<_> = std::fs::read_dir(&project)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before.len(), after.len(), "the project gained a file");
+        // Proof that kicad-cli reads the copy: the project's sub-sheet is
+        // removed, so a run that read it would lose that sheet's parts.
+        std::fs::remove_file(&absolute).unwrap();
+        let exported = tmp.path().join("exported");
+        std::fs::create_dir(&exported).unwrap();
+        let on_copy = crate::tools::cli::export_simulation_netlists(
+            &cli,
+            &snapshot.root_sheet,
+            &exported,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(count(&on_project.kicad) > 0);
+        assert_eq!(count(&on_copy.kicad), count(&on_project.kicad));
     }
 
     /// pic_programmer with a second top-level sheet listed in its project:

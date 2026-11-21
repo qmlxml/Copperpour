@@ -153,6 +153,15 @@ Each entry names where it was found, what is wrong, and the condition that close
   Measured with pic_programmer plus a second top-level sheet: 64 components on both the project
   and the copy. With the top-level sheets switched off, the copy gave 125.
 
+- **With a root schematic that is a symbolic link to a file in another folder, the simulation
+  rewrites `Sim.Library` paths against the linked file's folder**, while the sheets and the project
+  file are taken from the folder the link is in (review 1 of
+  `docs/development/2026-11-21-01-Shared_sheet_walk.md`; read, not measured). kicad-cli on the project
+  would resolve them against the link's folder. The deck check's allowed folders
+  (`simulation.rs`, `project_dir`) are resolved the same way as the rewrite, so changing one alone
+  would make them disagree. Closing condition: both use the folder the link is in, with the Windows
+  include check (`a_rewritten_model_path_passes_the_include_check`) still passing.
+
 ## Freerouting (plan step 5)
 
 - **No progress over the HTTP transport.** The contribution broadcast progress to every open GET
