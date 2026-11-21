@@ -524,7 +524,11 @@ pub(crate) fn copy_hierarchy(
     rewrite: Option<SheetRewrite<'_>>,
 ) -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
-    let (destinations, copied_root) = copy_destinations(root, &hierarchy.copied, into)?;
+    let CopyLayout {
+        destinations,
+        copied_root,
+        ..
+    } = copy_destinations(root, &hierarchy.copied, into)?;
     for (file, destination) in &destinations {
         let bytes = hierarchy
             .contents
@@ -563,7 +567,7 @@ pub(crate) fn copy_destinations(
     root: &Path,
     copied: &[PathBuf],
     into: &Path,
-) -> anyhow::Result<(std::collections::BTreeMap<PathBuf, PathBuf>, PathBuf)> {
+) -> anyhow::Result<CopyLayout> {
     use anyhow::Context as _;
     let root = written_absolute(root)?;
     let mut common = root
@@ -587,7 +591,22 @@ pub(crate) fn copy_destinations(
     for file in copied {
         destinations.insert(file.clone(), place(file)?);
     }
-    Ok((destinations, place(&root)?))
+    Ok(CopyLayout {
+        destinations,
+        copied_root: place(&root)?,
+        common,
+    })
+}
+
+/// Where [`copy_destinations`] puts each file.
+pub(crate) struct CopyLayout {
+    /// Each copied file's path in the project, and its copy's path.
+    pub(crate) destinations: std::collections::BTreeMap<PathBuf, PathBuf>,
+    /// The copy of the root sheet.
+    pub(crate) copied_root: PathBuf,
+    /// The folder in the project that the copy folder stands for: a path in
+    /// the copy is this folder's path with the copy folder in its place.
+    pub(crate) common: PathBuf,
 }
 
 /// Copy the project's library tables (`sym-lib-table`, `fp-lib-table`) from
@@ -597,16 +616,22 @@ pub(crate) fn copy_destinations(
 /// and footprint from a project library as missing: 190 violations instead of
 /// 44 on pic_programmer (kicad-cli 10.0.8).
 ///
-/// - The folder is written as it is, back slashes included: kicad-cli 10.0.8
+/// - The folder is written as it is, back slashes included. kicad-cli 10.0.8
 ///   reads a table's strings without unescaping (a folder named `back\slash`
 ///   worked written raw and failed written `back\\slash`), which is also how
-///   KiCad expands `${KIPRJMOD}` itself. A folder containing `"` cannot be
-///   written into a table string, so it is refused.
-/// - A row of type `Table`, which loads another table file in place, keeps its
-///   `${KIPRJMOD}`, now meaning the copy, and that table is copied beside it
-///   with the same treatment, so its own rows name the project too.
-/// - A table that is missing is skipped; one that is not a regular file or
-///   is over 16 MB is refused.
+///   it expands `${KIPRJMOD}` itself. KiCad's development branch unescapes
+///   them since 2026-09-20 (`library_table_parser.cpp`), so a release with
+///   that change needs the folder escaped; recorded in `docs/BACKLOG.md`. A
+///   folder containing `"` cannot be written unescaped, so it is refused.
+/// - A row of type `Table`, which loads another table file, is pointed at a
+///   rewritten copy of that table kept in `copy_dir/.copperpour-tables/`, so
+///   its own rows name the project too. Nothing is written outside
+///   `copy_dir`. Each table is copied once (by its resolved path), at most
+///   [`MAX_NESTED_TABLES`] in all; a nested table that does not exist or is
+///   not a regular file of at most 16 MB is left named as it is, as KiCad
+///   then skips it on the project too.
+/// - The rows are found in the file's text as kicad-cli 10.0.8 reads it,
+///   without unescaping, rather than through this crate's parser.
 pub(crate) fn copy_library_tables(project_dir: &Path, copy_dir: &Path) -> anyhow::Result<()> {
     let live = project_dir.to_string_lossy().into_owned();
     if live.contains('"') {
@@ -617,74 +642,165 @@ pub(crate) fn copy_library_tables(project_dir: &Path, copy_dir: &Path) -> anyhow
         ))
         .into());
     }
+    let mut copier = TableCopier {
+        live,
+        nested_dir: copy_dir.join(".copperpour-tables"),
+        copied: std::collections::HashMap::new(),
+    };
     for name in ["sym-lib-table", "fp-lib-table"] {
-        copy_library_table(project_dir, copy_dir, Path::new(name), &live, 0)?;
+        let table = project_dir.join(name);
+        match std::fs::metadata(&table) {
+            Err(_) => continue,
+            Ok(metadata) if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES => {
+                return Err(SheetHierarchyInvalid(format!(
+                    "the library table {} is not a regular file of at most \
+                     {MAX_PROJECT_FILE_BYTES} bytes",
+                    table.display()
+                ))
+                .into())
+            }
+            Ok(_) => {}
+        }
+        let text = copier.rewrite(&table)?;
+        std::fs::write(copy_dir.join(name), text)
+            .map_err(|error| anyhow::anyhow!("cannot copy {}: {error}", table.display()))?;
     }
     Ok(())
 }
 
-/// How deep tables may load tables; deeper rows are left as written.
-const MAX_TABLE_DEPTH: usize = 8;
+/// How many nested tables one copy follows in all. Each is copied once, so
+/// a table that names itself, or tables naming each other, end at once.
+pub(crate) const MAX_NESTED_TABLES: usize = 64;
 
-fn copy_library_table(
-    project_dir: &Path,
-    copy_dir: &Path,
-    relative: &Path,
-    live: &str,
-    depth: usize,
-) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    let table = project_dir.join(relative);
-    let metadata = match std::fs::metadata(&table) {
-        Err(_) => return Ok(()),
-        Ok(metadata) => metadata,
-    };
-    if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(SheetHierarchyInvalid(format!(
-            "the library table {} is not a regular file of at most {MAX_PROJECT_FILE_BYTES} bytes",
-            table.display()
-        ))
-        .into());
+struct TableCopier {
+    live: String,
+    nested_dir: PathBuf,
+    /// Each nested table copied so far, by its resolved path in the project,
+    /// with the path of its copy.
+    copied: std::collections::HashMap<PathBuf, PathBuf>,
+}
+
+impl TableCopier {
+    /// `table`'s text for the copy: each `Table` row pointed at a copy of the
+    /// table it names, then `${KIPRJMOD}` replaced by the project folder.
+    fn rewrite(&mut self, table: &Path) -> anyhow::Result<String> {
+        let source = std::fs::read_to_string(table)
+            .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", table.display()))?;
+        let mut out = String::with_capacity(source.len());
+        let mut last = 0;
+        for (span, uri) in nested_table_uris(&source) {
+            let expanded = uri
+                .replace("${KIPRJMOD}", &self.live)
+                .replace("$(KIPRJMOD)", &self.live);
+            if !Path::new(&expanded).is_absolute() {
+                // Relative to the parent table's folder: on the project that
+                // fails too (measured on kicad-cli 10.0.8), so it is kept.
+                continue;
+            }
+            let Some(copy) = self.copy_nested(Path::new(&expanded))? else {
+                continue;
+            };
+            out.push_str(&source[last..span.start]);
+            out.push_str(&copy.to_string_lossy());
+            last = span.end;
+        }
+        out.push_str(&source[last..]);
+        Ok(out
+            .replace("${KIPRJMOD}", &self.live)
+            .replace("$(KIPRJMOD)", &self.live))
     }
-    let source = std::fs::read_to_string(&table)
-        .with_context(|| format!("cannot read {}", table.display()))?;
-    // The rows that load another table, by their URI as written.
-    let mut nested: Vec<String> = Vec::new();
-    if let Ok(tree) = parse_sexp(&source) {
-        for row in tree.find_all("lib") {
-            if row.find_str("type") == Some("Table") {
-                if let Some(uri) = row.find_str("uri") {
-                    nested.push(uri.to_string());
+
+    /// The path of `table`'s copy, copying it the first time; `None` when it
+    /// is not a regular file of at most 16 MB.
+    fn copy_nested(&mut self, table: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let resolved = written_absolute(table)?;
+        if let Some(copy) = self.copied.get(&resolved) {
+            return Ok(Some(copy.clone()));
+        }
+        match std::fs::metadata(&resolved) {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_PROJECT_FILE_BYTES => {}
+            _ => return Ok(None),
+        }
+        if self.copied.len() >= MAX_NESTED_TABLES {
+            return Err(SheetHierarchyInvalid(format!(
+                "the library tables load more than {MAX_NESTED_TABLES} other tables"
+            ))
+            .into());
+        }
+        let name = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let copy = self
+            .nested_dir
+            .join(format!("{}-{name}", self.copied.len()));
+        // Recorded before the copy is written, so a table that names itself
+        // gets this path rather than a second copy.
+        self.copied.insert(resolved.clone(), copy.clone());
+        let text = self.rewrite(&resolved)?;
+        std::fs::create_dir_all(&self.nested_dir)?;
+        std::fs::write(&copy, text)
+            .map_err(|error| anyhow::anyhow!("cannot copy {}: {error}", resolved.display()))?;
+        Ok(Some(copy))
+    }
+}
+
+/// The URI value spans of every `(lib …)` row of `(type "Table")` in a
+/// library table's text, read as kicad-cli 10.0.8 reads it: a string runs to
+/// the next `"`, with no escapes.
+fn nested_table_uris(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("(lib") {
+        let start = from + offset;
+        // The row ends at the parenthesis that closes it, outside strings.
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut end = text.len();
+        for (index, byte) in bytes.iter().enumerate().skip(start) {
+            match byte {
+                b'"' => in_string = !in_string,
+                b'(' if !in_string => depth += 1,
+                b')' if !in_string => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + 1;
+                        break;
+                    }
                 }
+                _ => {}
             }
         }
-    }
-    let mut text = source
-        .replace("${KIPRJMOD}", live)
-        .replace("$(KIPRJMOD)", live);
-    for uri in &nested {
-        let rest = uri
-            .strip_prefix("${KIPRJMOD}")
-            .or_else(|| uri.strip_prefix("$(KIPRJMOD)"));
-        let Some(rest) = rest else {
+        let row = &text[start..end];
+        from = end.max(start + 1);
+        let is_table = row
+            .split("(type")
+            .nth(1)
+            .is_some_and(|rest| rest.trim_start().starts_with("\"Table\""));
+        if !is_table {
+            continue;
+        }
+        let Some(uri_at) = row.find("(uri") else {
             continue;
         };
-        if depth >= MAX_TABLE_DEPTH {
+        let after = &row[uri_at + "(uri".len()..];
+        let Some(quote) = after.find('"') else {
+            continue;
+        };
+        if !after[..quote].trim().is_empty() {
             continue;
         }
-        let expanded = uri
-            .replace("${KIPRJMOD}", live)
-            .replace("$(KIPRJMOD)", live);
-        text = text.replace(&format!("\"{expanded}\""), &format!("\"{uri}\""));
-        let nested_relative = PathBuf::from(rest.trim_start_matches(['/', '\\']));
-        if let Some(parent) = copy_dir.join(&nested_relative).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        copy_library_table(project_dir, copy_dir, &nested_relative, live, depth + 1)?;
+        let value_start = start + uri_at + "(uri".len() + quote + 1;
+        let Some(length) = text[value_start..end].find('"') else {
+            continue;
+        };
+        found.push((
+            value_start..value_start + length,
+            text[value_start..value_start + length].to_string(),
+        ));
     }
-    std::fs::write(copy_dir.join(relative), text)
-        .with_context(|| format!("cannot copy {}", table.display()))?;
-    Ok(())
+    found
 }
 
 /// `path` made absolute, with `.` dropped and each `..` removing the folder

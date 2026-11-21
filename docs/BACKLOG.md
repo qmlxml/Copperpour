@@ -82,6 +82,14 @@ Each entry names where it was found, what is wrong, and the condition that close
   including a `.konnect-export-*` folder in the user's output folder. On Windows the kill also
   reaches only the started process, so a wrapper's children would need a job object. Closing
   condition: the drop path waits as the timeout path does, and Windows kills the job.
+- **The ERC copy's library tables write the project folder unescaped, which only kicad-cli 10.0.8
+  and earlier read correctly** (review 2 of `docs/development/2026-11-21-02-ERC_on_a_copy.md`).
+  kicad-cli 10.0.8 reads table strings without unescaping, measured. KiCad's development branch
+  unescapes `\n`, `\r`, `\\` and `\"` since commit e54723e1d5 (2026-09-20,
+  `library_table_parser.cpp`), and which release first carries that change was not found. On such a
+  release, a Windows folder such as `C:\Users\x\new_board` would read back with a line break in it.
+  Closing condition: the folder escaped when the installed kicad-cli unescapes, chosen by its
+  version or by a measurement made once per server start, with a live test on each kind.
 - **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
   (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
   10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli

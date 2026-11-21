@@ -944,6 +944,24 @@ const KICAD_REPORTED_KEYS: (&str, &str) = ("kicad_reported_x", "kicad_reported_y
 
 /// Shape an ERC run into the tool's response: the violations at or above
 /// `min_severity`, and what the coordinates on them are worth.
+/// Apply `change` to every string in `value`, in place.
+fn map_strings(value: &mut serde_json::Value, change: &dyn Fn(&str) -> String) {
+    match value {
+        serde_json::Value::String(text) => *text = change(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                map_strings(item, change);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for item in fields.values_mut() {
+                map_strings(item, change);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn erc_response(report: &cli::ErcReport, min_severity: &str) -> serde_json::Value {
     let severity_rank = |s: &str| match s {
         "error" => 2,
@@ -1065,7 +1083,7 @@ async fn handle_run_erc(
     // `erc_live_on_a_copy_matches_the_project`.
     if !sch_path.is_file() {
         return Ok(CallToolResult::error(format!(
-            "Schematic {} does not exist",
+            "Schematic {} does not exist or is not a regular file",
             sch_path.display()
         )));
     }
@@ -1079,25 +1097,31 @@ async fn handle_run_erc(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let unread = hierarchy.unread.clone();
         let models = PathBuf::from(copperpour_sexp::paths::display_path(&project_dir));
-        let rewrite = |_: &Path, source: &str| {
-            crate::simulation::snapshot::absolute_sim_libraries(source, &models)
-        };
-        let copied_root = copy_hierarchy(
-            &root,
-            &hierarchy,
-            &staging.path().join("project"),
-            Some(&rewrite),
-        )?;
-        let copy_dir = copied_root
+        let into = staging.path().join("project");
+        let layout =
+            crate::simulation::snapshot::copy_every_sheet(&root, hierarchy, &into, &models)?;
+        // A root the walk could not read was not copied; kicad-cli would only
+        // fail to load the copy.
+        if !layout.copied_root.is_file() {
+            return Err(crate::sheet_copy::SheetHierarchyInvalid(format!(
+                "the schematic {} cannot be read: {}",
+                root.display(),
+                unread.join("; ")
+            ))
+            .into());
+        }
+        let copy_dir = layout
+            .copied_root
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         crate::sheet_copy::copy_library_tables(&project_dir, &copy_dir)?;
-        Ok((staging, copied_root, project_dir, copy_dir))
+        Ok((staging, layout.copied_root, into, layout.common))
     })
     .await;
-    let (_staging, copied_root, project_dir, copy_dir) = match copied {
+    let (_staging, copied_root, copy_folder, project_folder) = match copied {
         Ok(copied) => copied,
         Err(error) => {
             return Ok(CallToolResult::error(format!(
@@ -1105,15 +1129,20 @@ async fn handle_run_erc(
             )))
         }
     };
-    // kicad-cli's own messages name the copy, which is removed when this
-    // call returns; the project folder is what the caller knows.
+    // kicad-cli's messages name files in the copy, which is removed when this
+    // call returns; the caller knows the project's files. A path in the copy
+    // is the project's path with the copy folder in place of `project_folder`.
+    let to_project = |text: &str| {
+        text.replace(
+            &*copy_folder.to_string_lossy(),
+            &project_folder.to_string_lossy(),
+        )
+    };
     let report = cli::run_erc_on_private_copy(&ctx.config.kicad_cli, &copied_root)
         .await
-        .map_err(|error| {
-            anyhow::anyhow!(format!("{error:#}")
-                .replace(&*copy_dir.to_string_lossy(), &project_dir.to_string_lossy()))
-        })?;
-    let response = erc_response(&report, min_severity);
+        .map_err(|error| anyhow::anyhow!(to_project(&format!("{error:#}"))))?;
+    let mut response = erc_response(&report, min_severity);
+    map_strings(&mut response, &to_project);
 
     // Optionally write the report to a file. The whole response goes in, not
     // the violation array alone: the file is the copy that gets handed to
@@ -3403,15 +3432,132 @@ mod erc_copy_tests {
         .unwrap();
         crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
         let top = std::fs::read_to_string(copy.join("sym-lib-table")).unwrap();
+        let nested_copy = copy.join(".copperpour-tables/0-sub-sym-lib-table");
         assert!(
-            top.contains("\"${KIPRJMOD}/tables/sub-sym-lib-table\""),
+            top.contains(&format!("\"{}\"", nested_copy.to_string_lossy())),
             "{top}"
         );
-        let nested = std::fs::read_to_string(copy.join("tables/sub-sym-lib-table")).unwrap();
+        let nested = std::fs::read_to_string(&nested_copy).unwrap();
         assert!(
             nested.contains(&format!("{}/a.kicad_sym", project.to_string_lossy())),
             "{nested}"
         );
+    }
+
+    /// A nested row whose path leaves the project (`..`) is copied like any
+    /// other into the copy's own table folder: nothing is written outside the
+    /// copy, and the shared table it names is left as it was. Before review 2
+    /// the copy was written at the row's path, which could name any file.
+    #[test]
+    fn a_nested_table_outside_the_project_is_copied_inside_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let shared = tmp.path().join("shared");
+        let copy = tmp.path().join("stage/c");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let shared_text =
+            "(sym_lib_table (lib (name \"a\")(type \"KiCad\")(uri \"${KIPRJMOD}/a.kicad_sym\")))";
+        std::fs::write(shared.join("t"), shared_text).unwrap();
+        std::fs::write(
+            project.join("sym-lib-table"),
+            "(sym_lib_table (lib (name \"s\")(type \"Table\")(uri \"${KIPRJMOD}/../shared/t\")))",
+        )
+        .unwrap();
+        crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shared.join("t")).unwrap(),
+            shared_text
+        );
+        let mut written: Vec<_> = walk(tmp.path());
+        written.sort();
+        assert!(
+            written.iter().all(|path| path.starts_with(&project)
+                || path.starts_with(&shared)
+                || path.starts_with(&copy)),
+            "{written:?}"
+        );
+        let nested = std::fs::read_to_string(copy.join(".copperpour-tables/0-t")).unwrap();
+        assert!(
+            nested.contains(&format!("{}/a.kicad_sym", project.to_string_lossy())),
+            "{nested}"
+        );
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// Tables naming themselves under many spellings are each copied once,
+    /// so the copy ends at once. Before review 2 the copy was made again for
+    /// each row at each level: four such rows took 1.9 s and seven passed the
+    /// 300 s limit.
+    #[test]
+    fn a_table_naming_itself_many_times_is_copied_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let copy = tmp.path().join("c");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let mut rows = String::new();
+        for count in 1..=8 {
+            let spelling = "./".repeat(count);
+            rows.push_str(&format!(
+                "(lib (name \"n{count}\")(type \"Table\")(uri \"${{KIPRJMOD}}/{spelling}sym-lib-table\"))"
+            ));
+        }
+        std::fs::write(
+            project.join("sym-lib-table"),
+            format!("(sym_lib_table {rows})"),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_dir(copy.join(".copperpour-tables"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    /// A nested row with an absolute path is copied too: its own
+    /// `${KIPRJMOD}` rows would otherwise mean the copy.
+    #[test]
+    fn a_nested_table_named_by_an_absolute_path_is_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let copy = tmp.path().join("c");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        let elsewhere = tmp.path().join("t");
+        std::fs::write(
+            &elsewhere,
+            "(sym_lib_table (lib (name \"a\")(type \"KiCad\")(uri \"${KIPRJMOD}/a.kicad_sym\")))",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("sym-lib-table"),
+            format!(
+                "(sym_lib_table (lib (name \"s\")(type \"Table\")(uri \"{}\")))",
+                elsewhere.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
+        let nested = std::fs::read_to_string(copy.join(".copperpour-tables/0-t")).unwrap();
+        assert!(!nested.contains("KIPRJMOD"), "{nested}");
     }
 
     /// A double quote cannot be written into a table string; such a project
@@ -3451,8 +3597,9 @@ mod erc_copy_tests {
         let demos = PathBuf::from(std::env::var_os("KICAD_DEMOS").unwrap());
         let cli_path = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
         // Projects with project libraries, with relative SPICE model paths
-        // (laser_driver, buck_conv), with an IBIS model, and with the symbol
-        // table loaded through a nested table (the last entry).
+        // (laser_driver, buck_conv), with an IBIS model, with the symbol table
+        // loaded through a nested table, and with a sub-sheet named by an
+        // absolute path whose relative model paths are checked (the last).
         for (demo, root, nested) in [
             ("pic_programmer", "pic_programmer.kicad_sch", false),
             (
@@ -3468,10 +3615,43 @@ mod erc_copy_tests {
             ),
             ("simulation/ibis", "ibis.kicad_sch", false),
             ("pic_programmer", "pic_programmer.kicad_sch", true),
+            ("absolute", "pic_programmer.kicad_sch", false),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("project");
-            copy_tree(&demos.join(demo), &project);
+            if demo == "absolute" {
+                // pic_programmer whose sub-sheet is laser_driver's, named by
+                // an absolute path, with the simulation-model check on, so
+                // laser_driver's relative model paths are checked.
+                copy_tree(&demos.join("pic_programmer"), &project);
+                copy_tree(&demos.join("simulation/laser_driver"), &project.join("ld"));
+                let sub = project.join("ld/laser_driver.kicad_sch");
+                std::fs::rename(&sub, project.join("laser.kicad_sch")).unwrap();
+                for model in ["ad8009.lib", "fzt1049a.lib", "laser.lib"] {
+                    std::fs::rename(project.join("ld").join(model), project.join(model)).unwrap();
+                }
+                let root_file = project.join(root);
+                let text = std::fs::read_to_string(&root_file).unwrap();
+                let absolute = project
+                    .join("laser.kicad_sch")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                std::fs::write(
+                    &root_file,
+                    text.replace(
+                        "\"Sheetfile\" \"pic_sockets.kicad_sch\"",
+                        &format!("\"Sheetfile\" \"{absolute}\""),
+                    ),
+                )
+                .unwrap();
+                let pro = project.join("pic_programmer.kicad_pro");
+                let mut settings: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+                settings["erc"]["rule_severities"]["simulation_model_issue"] = json!("error");
+                std::fs::write(&pro, settings.to_string()).unwrap();
+            } else {
+                copy_tree(&demos.join(demo), &project);
+            }
             if nested {
                 std::fs::rename(
                     project.join("sym-lib-table"),

@@ -43,9 +43,7 @@ pub(crate) struct Snapshot {
 /// named in a way the walk cannot resolve, part of a cycle, or outside the
 /// project folder.
 pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
-    use crate::sheet_copy::{
-        copy_destinations, copy_hierarchy, sheet_hierarchy, written_absolute, SheetHierarchyInvalid,
-    };
+    use crate::sheet_copy::{sheet_hierarchy, written_absolute, SheetHierarchyInvalid};
     let project_dir = root
         .canonicalize()
         .with_context(|| format!("cannot resolve schematic {}", root.display()))?
@@ -116,50 +114,17 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
         .into());
     }
 
-    // A sheet named by an absolute path is copied too (every such sheet is
-    // inside the project by now), and every absolute reference to a copied
-    // sheet is pointed at its copy, so kicad-cli, the snapshot's hash and its
-    // exclude-from-simulation flags all read the copy. Otherwise kicad-cli
-    // would read the project's file, whose relative `Sim.Library` values were
-    // never rewritten.
-    let mut hierarchy = hierarchy;
-    let in_place = std::mem::take(&mut hierarchy.in_place);
-    hierarchy.copied.extend(in_place);
     let mut locks_present = Vec::new();
-    for sheet in &hierarchy.copied {
+    for sheet in hierarchy.copied.iter().chain(&hierarchy.in_place) {
         if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
             if lock.exists() {
                 locks_present.push(lock);
             }
         }
     }
-    let (destinations, _) = copy_destinations(root, &hierarchy.copied, into)?;
-    let variables = &hierarchy.variables;
-    let rewrite = |file: &Path, source: &str| {
-        let text = absolute_sim_libraries(source, &written_dir);
-        let folder = destinations
-            .get(file)
-            .and_then(|copy| copy.parent())
-            .unwrap_or(into);
-        redirect_sheet_files(&text, variables, &destinations, folder)
-    };
-    let root_sheet = copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
-    // Checked rather than assumed: a reference the rewrite did not reach
-    // would have kicad-cli read the project's file.
-    for (original, copy) in &destinations {
-        let text = std::fs::read_to_string(copy)?;
-        if let Some(missed) = absolute_references(&text, variables)
-            .into_iter()
-            .find(|path| destinations.contains_key(path))
-        {
-            return Err(invalid(format!(
-                "the copy of sheet {} still names {} by its path in the project, so kicad-cli \
-                 would read that file instead of its copy",
-                original.display(),
-                missed.display()
-            )));
-        }
-    }
+    let sheet_file_names = hierarchy.file_names.clone();
+    let copied = copy_every_sheet(root, hierarchy, into, &written_dir)?;
+    let root_sheet = copied.copied_root;
 
     let project_file = root_dir.join(root.file_name().context("schematic has no file name")?);
     let project_file = project_file.with_extension("kicad_pro");
@@ -175,8 +140,58 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
     Ok(Snapshot {
         root_sheet,
         locks_present,
-        sheet_file_names: hierarchy.file_names.clone(),
+        sheet_file_names,
     })
+}
+
+/// Copy every sheet of `hierarchy` into `into`, including the sheets named by
+/// an absolute path, and point every absolute reference in the copies at the
+/// copy, so kicad-cli reads only the copy. Relative `Sim.Library` values are
+/// made absolute against `model_dir`, the project folder, because kicad-cli
+/// resolves them against the folder of the file it is given. Shared by the
+/// simulation's snapshot and `run_erc`.
+///
+/// Checked rather than assumed: if a copied sheet still names a copied sheet
+/// by its path in the project, the copy is refused, since kicad-cli would
+/// read that file instead.
+pub(crate) fn copy_every_sheet(
+    root: &Path,
+    hierarchy: crate::sheet_copy::SheetHierarchy,
+    into: &Path,
+    model_dir: &Path,
+) -> Result<crate::sheet_copy::CopyLayout> {
+    use crate::sheet_copy::{copy_destinations, copy_hierarchy, SheetHierarchyInvalid};
+    let mut hierarchy = hierarchy;
+    let in_place = std::mem::take(&mut hierarchy.in_place);
+    hierarchy.copied.extend(in_place);
+    let layout = copy_destinations(root, &hierarchy.copied, into)?;
+    let destinations = &layout.destinations;
+    let variables = &hierarchy.variables;
+    let rewrite = |file: &Path, source: &str| {
+        let text = absolute_sim_libraries(source, model_dir);
+        let folder = destinations
+            .get(file)
+            .and_then(|copy| copy.parent())
+            .unwrap_or(into);
+        redirect_sheet_files(&text, variables, destinations, folder)
+    };
+    copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
+    for (original, copy) in destinations {
+        let text = std::fs::read_to_string(copy)?;
+        if let Some(missed) = absolute_references(&text, variables)
+            .into_iter()
+            .find(|path| destinations.contains_key(path))
+        {
+            return Err(SheetHierarchyInvalid(format!(
+                "the copy of sheet {} still names {} by its path in the project, so kicad-cli \
+                 would read that file instead of its copy",
+                original.display(),
+                missed.display()
+            ))
+            .into());
+        }
+    }
+    Ok(layout)
 }
 
 /// The value spans of every `(property "Sheetfile" "...")` (or the older
