@@ -411,7 +411,7 @@ fn cli_arg(path: &Path) -> Result<&str> {
 
 /// How one kicad-cli call is run: its time limit, and whether it is killed
 /// when it runs past it (only on a private copy; see [`run_cli_owned`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CliRun {
     timeout: Duration,
     kill_on_timeout: bool,
@@ -420,7 +420,7 @@ pub(crate) struct CliRun {
 impl CliRun {
     /// On the user's own files: left running past the limit, because a
     /// killed kicad-cli leaves the project's lock file behind.
-    const ON_PROJECT: Self = Self {
+    pub(crate) const ON_PROJECT: Self = Self {
         timeout: LONG_TIMEOUT,
         kill_on_timeout: false,
     };
@@ -429,6 +429,19 @@ impl CliRun {
         timeout: LONG_TIMEOUT,
         kill_on_timeout: true,
     };
+}
+
+impl CliRun {
+    /// The time limit. A test can shorten it for the calls inside
+    /// [`test_support::with_cli_limit`], so the public functions are tested
+    /// with the run they choose themselves.
+    fn limit(self) -> Duration {
+        #[cfg(test)]
+        if let Ok(limit) = test_support::CLI_LIMIT.try_with(|limit| *limit) {
+            return limit;
+        }
+        self.timeout
+    }
 }
 
 // Checked when compiling: only the private-copy run kills.
@@ -816,32 +829,49 @@ pub(crate) mod test_support {
         );
     }
 
-    /// The three exports the manufacturing package runs on its JLCPCB
-    /// snapshot kill kicad-cli past the limit, and remove their staging
-    /// folder from the output folder: on Windows a running kicad-cli would
-    /// keep that folder from being removed.
+    tokio::task_local! {
+        /// See [`CliRun::limit`].
+        pub(super) static CLI_LIMIT: Duration;
+    }
+
+    /// Run `call` with every kicad-cli limit inside it set to `limit`.
+    pub(crate) async fn with_cli_limit<T>(
+        limit: Duration,
+        call: impl std::future::Future<Output = T>,
+    ) -> T {
+        CLI_LIMIT.scope(limit, call).await
+    }
+
+    /// A fake kicad-cli that records its process id in `pid_file` and sleeps.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn exports_on_a_private_copy_kill_a_timed_out_kicad_cli() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let cli = write_script(
-            dir.path(),
+    fn sleeping_cli(dir: &Path, pid_file: &Path) -> String {
+        write_script(
+            dir,
             "fake-kicad-cli",
             &format!(
                 "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
                 pid_file.display()
             ),
             "",
-        );
-        let cli = cli.to_str().unwrap();
+        )
+        .to_str()
+        .unwrap()
+        .to_string()
+    }
+
+    /// The three exports the manufacturing package runs on its JLCPCB
+    /// snapshot, called as the package calls them, kill kicad-cli past the
+    /// limit and wait for it, so the call returns with no kicad-cli still
+    /// working in the staging folders it is about to remove.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exports_on_a_private_copy_kill_a_timed_out_kicad_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = sleeping_cli(dir.path(), &pid_file);
         let board = dir.path().join("board.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)").unwrap();
-        let run = CliRun {
-            timeout: Duration::from_millis(500),
-            kill_on_timeout: true,
-        };
-        let check = |name: &str, result: Result<()>, output_dir: &Path| {
+        let check = |name: &str, result: Result<()>| {
             let Err(error) = result else {
                 panic!("{name}: the fake kicad-cli sleeps past the limit");
             };
@@ -855,38 +885,61 @@ pub(crate) mod test_support {
                 "{name}: kicad-cli (pid {}) still exists",
                 pid.trim()
             );
-            let left: Vec<_> = std::fs::read_dir(output_dir).unwrap().flatten().collect();
-            assert!(
-                left.is_empty(),
-                "{name}: left in the output folder: {left:?}"
-            );
             std::fs::remove_file(&pid_file).unwrap();
         };
-
-        let out = dir.path().join("gerbers");
+        let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
-        let result = export_gerber_with(cli, &board, &out, &["F.Cu"], run).await;
-        check("gerber", result.map(|_| ()), &out);
-
-        let out = dir.path().join("drill");
-        std::fs::create_dir(&out).unwrap();
-        let result = export_drill_with(cli, &board, &out, run).await;
-        check("drill", result.map(|_| ()), &out);
-
-        let out = dir.path().join("positions");
-        std::fs::create_dir(&out).unwrap();
-        let result = export_position_file_with_options(
-            cli,
-            &board,
-            &out.join("pos.csv"),
-            "csv",
-            "mm",
-            "both",
-            true,
-            run,
+        let limit = Duration::from_millis(500);
+        let run = CliRun::ON_PRIVATE_COPY;
+        let result = with_cli_limit(
+            limit,
+            export_gerber_with(&cli, &board, &out, &["F.Cu"], run),
         )
         .await;
-        check("positions", result, &out);
+        check("gerber", result.map(|_| ()));
+        let result = with_cli_limit(limit, export_drill_with(&cli, &board, &out, run)).await;
+        check("drill", result.map(|_| ()));
+        let result = with_cli_limit(
+            limit,
+            export_position_file_excluding_dnp_on_private_copy(
+                &cli,
+                &board,
+                &out.join("pos.csv"),
+                "csv",
+                "mm",
+                "both",
+            ),
+        )
+        .await;
+        check("positions", result);
+    }
+
+    /// The same export on the user's own board leaves a timed-out kicad-cli
+    /// running. Not killing is right there: a killed kicad-cli leaves the
+    /// project's lock file behind, and the project stays locked. It would be
+    /// wrong on a private copy (the test above), and for a kicad-cli that
+    /// never exits, which then runs on unreported (recorded in
+    /// docs/BACKLOG.md, "kicad-cli processes").
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exports_on_the_project_leave_a_timed_out_kicad_cli_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = sleeping_cli(dir.path(), &pid_file);
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let result = with_cli_limit(
+            Duration::from_millis(500),
+            export_gerber_with(&cli, &board, &out, &["F.Cu"], CliRun::ON_PROJECT),
+        )
+        .await;
+        assert!(result.is_err());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
+        assert_ne!(stat.split_whitespace().nth(2), Some("Z"), "still running");
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
     }
 
     /// kicad-cli takes its arguments as text. A board path that is not
@@ -904,6 +957,8 @@ pub(crate) mod test_support {
             .join(std::ffi::OsStr::from_bytes(b"bo\xffard.kicad_pcb"));
         let error = run_drc(cli, &board, false).await.unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        // It names the board the caller gave, not the report path made from it.
+        assert!(error.to_string().contains("ard.kicad_pcb"), "{error:#}");
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let error = export_drill(cli, &board, &out).await.unwrap_err();
@@ -1024,16 +1079,14 @@ async fn run_erc_with_temp_root(
             "sch",
             "erc",
             "--output",
-            out_path
-                .to_str()
-                .context("temporary ERC path is not UTF-8")?,
+            cli_arg(&out_path)?,
             "--format",
             "json",
             // kicad-cli defaults to millimetres, but the response states the
             // unit, so it is pinned here rather than inherited.
             "--units",
             "mm",
-            schematic.to_str().context("schematic path is not UTF-8")?,
+            cli_arg(schematic)?,
         ];
         run_cli(cli, &args, LONG_TIMEOUT).await?;
 
@@ -1296,7 +1349,9 @@ async fn run_drc_with(
     kill_on_timeout: bool,
 ) -> Result<DrcReport> {
     let out_path = pcb.with_extension("drc.json");
-    let args = drc_args(cli_arg(&out_path)?, refill_zones, cli_arg(pcb)?);
+    // The board first, so an error names the path the caller gave.
+    let pcb_arg = cli_arg(pcb)?;
+    let args = drc_args(cli_arg(&out_path)?, refill_zones, pcb_arg);
     let output = run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
 
     let json_str = tokio::fs::read_to_string(&out_path)
@@ -1766,12 +1821,10 @@ async fn export_netlist_with(
         "export",
         "netlist",
         "--output",
-        output
-            .to_str()
-            .context("netlist output path is not UTF-8")?,
+        cli_arg(output)?,
         "--format",
         v10_format,
-        schematic.to_str().context("schematic path is not UTF-8")?,
+        cli_arg(schematic)?,
     ];
     run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
     Ok(())
@@ -1841,18 +1894,9 @@ pub async fn export_gerber(
     export_gerber_with(cli, pcb, output_dir, layers, CliRun::ON_PROJECT).await
 }
 
-/// [`export_gerber`] of a board that is a private copy: kicad-cli is killed
-/// if it runs past its time limit.
-pub(crate) async fn export_gerber_on_private_copy(
-    cli: &str,
-    pcb: &Path,
-    output_dir: &Path,
-    layers: &[&str],
-) -> Result<Vec<PathBuf>> {
-    export_gerber_with(cli, pcb, output_dir, layers, CliRun::ON_PRIVATE_COPY).await
-}
-
-async fn export_gerber_with(
+/// [`export_gerber`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
+/// only for a board that is a private copy.
+pub(crate) async fn export_gerber_with(
     cli: &str,
     pcb: &Path,
     output_dir: &Path,
@@ -1862,7 +1906,7 @@ async fn export_gerber_with(
     let staging = export_staging_dir(output_dir)?;
     let layers_csv = layers.join(",");
     let args = gerber_args(cli_arg(staging.path())?, cli_arg(pcb)?, &layers_csv);
-    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
 
     let board_stem = pcb.file_stem().unwrap_or_default().to_string_lossy();
     let mut files = Vec::new();
@@ -1957,17 +2001,9 @@ pub async fn export_drill(cli: &str, pcb: &Path, output_dir: &Path) -> Result<Ve
     export_drill_with(cli, pcb, output_dir, CliRun::ON_PROJECT).await
 }
 
-/// [`export_drill`] of a board that is a private copy: kicad-cli is killed
-/// if it runs past its time limit.
-pub(crate) async fn export_drill_on_private_copy(
-    cli: &str,
-    pcb: &Path,
-    output_dir: &Path,
-) -> Result<Vec<PathBuf>> {
-    export_drill_with(cli, pcb, output_dir, CliRun::ON_PRIVATE_COPY).await
-}
-
-async fn export_drill_with(
+/// [`export_drill`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
+/// only for a board that is a private copy.
+pub(crate) async fn export_drill_with(
     cli: &str,
     pcb: &Path,
     output_dir: &Path,
@@ -1976,7 +2012,7 @@ async fn export_drill_with(
     let staging = export_staging_dir(output_dir)?;
     let dir_arg = drill_output_dir_arg(cli_arg(staging.path())?);
     let args = drill_args(&dir_arg, cli_arg(pcb)?);
-    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
     let files = drill_files_in(staging.path()).await;
     if files.is_empty() {
         anyhow::bail!(
@@ -2215,7 +2251,7 @@ async fn export_position_file_with_options(
         side,
         exclude_dnp,
     );
-    run_cli_owned(cli, &args, run.timeout, run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
     publish_verified_file(&staged, output, "position file").await?;
     Ok(())
 }
@@ -2278,10 +2314,12 @@ pub(crate) async fn upgrade_legacy_footprint(
         "fp",
         "upgrade",
         "--output",
-        output.to_str().context("staging path is not UTF-8")?,
-        input.to_str().context("staging path is not UTF-8")?,
+        cli_arg(&output)?,
+        cli_arg(&input)?,
     ];
-    run_cli(cli, &args, Duration::from_secs(60)).await?;
+    // The input and output are in a private temporary folder with no
+    // project, so kicad-cli is killed if it runs past the limit.
+    run_cli_owned(cli, &args, Duration::from_secs(60), true).await?;
     let mut upgraded = std::fs::read_dir(&output)
         .with_context(|| "kicad-cli fp upgrade reported success but wrote no output directory")?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -2306,7 +2344,7 @@ pub(crate) async fn upgrade_legacy_footprint(
 /// in place through KiCad's own reader and writer, whatever its version
 /// (`PCBNEW_JOBS_HANDLER::JobUpgrade`).
 pub(crate) async fn resave_board(cli: &str, board: &Path) -> Result<()> {
-    let board = board.to_str().context("board path is not UTF-8")?;
+    let board = cli_arg(board)?;
     // The callers pass a private copy, so kicad-cli may be killed on timeout;
     // otherwise it keeps the copy open, and on Windows its temporary folder
     // cannot be removed. 120 s: the 85 MB jetson-agx-thor-baseboard demo

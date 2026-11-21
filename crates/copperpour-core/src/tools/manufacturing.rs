@@ -236,15 +236,15 @@ async fn handle_export_manufacturing_package(
     let gerber_dir = output_dir.join("gerbers");
     tokio::fs::create_dir_all(&gerber_dir).await?;
     let gerber_layer_refs = gerber_layers.iter().map(String::as_str).collect::<Vec<_>>();
-    // On the JLCPCB snapshot kicad-cli may be killed on timeout; on the
-    // user's board it is left running, because a killed kicad-cli leaves the
-    // project's lock file behind.
-    let gerbers = if snapshot.is_some() {
-        cli::export_gerber_on_private_copy(cli_path, &export_board, &gerber_dir, &gerber_layer_refs)
-            .await
-    } else {
-        cli::export_gerber(cli_path, &export_board, &gerber_dir, &gerber_layer_refs).await
-    };
+    let board_run = board_export_run(snapshot.is_some());
+    let gerbers = cli::export_gerber_with(
+        cli_path,
+        &export_board,
+        &gerber_dir,
+        &gerber_layer_refs,
+        board_run,
+    )
+    .await;
     match gerbers {
         Ok(gerber_files) => {
             info!(files = gerber_files.len(), "[BETA] Gerber export succeeded");
@@ -268,11 +268,7 @@ async fn handle_export_manufacturing_package(
     //    made KiCad create a directory named drill.drl, so the package
     //    advertised a "drill" file that was really an empty-looking folder and
     //    the real Excellon output never appeared in the file list at all.
-    let drills = if snapshot.is_some() {
-        cli::export_drill_on_private_copy(cli_path, &export_board, &gerber_dir).await
-    } else {
-        cli::export_drill(cli_path, &export_board, &gerber_dir).await
-    };
+    let drills = cli::export_drill_with(cli_path, &export_board, &gerber_dir, board_run).await;
     match drills {
         Ok(drill_files) => {
             info!(files = drill_files.len(), "[BETA] Drill export succeeded");
@@ -536,6 +532,18 @@ fn midpoint_failure(error: copperpour_ipc::IpcFailure) -> CallToolResult {
             },
             message,
         ),
+    }
+}
+
+/// How kicad-cli runs on the board the package exports. On the JLCPCB
+/// snapshot, a private copy, it is killed past its limit; on the user's board
+/// it is left running, because a killed kicad-cli leaves the project's lock
+/// file behind.
+fn board_export_run(on_snapshot: bool) -> cli::CliRun {
+    if on_snapshot {
+        cli::CliRun::ON_PRIVATE_COPY
+    } else {
+        cli::CliRun::ON_PROJECT
     }
 }
 
@@ -1700,6 +1708,13 @@ mod package_export_option_tests {
             }
             other => panic!("expected text result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_the_snapshot_board_is_exported_with_the_killing_run() {
+        // Killing on the user's board would leave its project locked.
+        assert_eq!(board_export_run(false), cli::CliRun::ON_PROJECT);
+        assert_eq!(board_export_run(true), cli::CliRun::ON_PRIVATE_COPY);
     }
 
     #[test]

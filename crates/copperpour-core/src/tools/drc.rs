@@ -161,6 +161,21 @@ pub(crate) async fn run(
             )));
         }
     }
+    // kicad-cli needs the board path as text. Refused here, before any live
+    // save or refill, rather than as an uncertain outcome after the save.
+    if board.to_str().is_none() {
+        return Ok(Err(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "board".into(),
+                reason: "path is not valid UTF-8, which kicad-cli's arguments require".into(),
+            },
+            format!(
+                "The board path {} is not valid UTF-8, which kicad-cli's arguments require. \
+                 No refill, save or CLI DRC was started.",
+                board.display()
+            ),
+        )));
+    }
     let mut saved_snapshot = None;
     if sync {
         let path = board.to_path_buf();
@@ -529,6 +544,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A board path kicad-cli cannot take is refused before the live save,
+    /// not reported as an uncertain outcome after it. Such a path cannot
+    /// arrive through MCP (its arguments are JSON text), so `run` is called
+    /// directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_board_path_that_is_not_utf8_is_refused_before_the_live_save() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bo\xffard.kicad_pcb"));
+        let ctx = crate::tools::ToolContext::new(
+            ServerConfig::default(),
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let Ok(Err(refusal)) = run(&ctx, &board, &json!({"sync_live_board": true})).await else {
+            panic!("expected a refusal");
+        };
+        let text = serde_json::to_string(&refusal).unwrap();
+        assert!(text.contains("not valid UTF-8"), "{text}");
+        assert!(
+            text.contains("No refill, save or CLI DRC was started"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

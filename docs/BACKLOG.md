@@ -53,6 +53,14 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **~~Manufacturing exports on a staged snapshot are not killed on timeout.~~ Fixed 2026-11-21**
   (`docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`): the Gerber, drill and
   JLCPCB position exports on the snapshot use the private-copy runner.
+- **A kicad-cli killed on timeout can leave a temporary file in the user's KiCad settings folder**
+  (review 1 of `docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`). kicad-cli 10.0.7
+  writes `~/.config/kicad/10.0/kicad_common.json` through `kicad_common.json.kicad-save-<pid>-0`
+  and then renames it (seen with strace). A kill between the two leaves the temporary file; the
+  settings file itself is not damaged. Two such files from 12 and 15 November were found in that
+  folder, with their origin unknown. This applies to every call that kills. Closing condition: the
+  killing runner removes `kicad-save-<pid>-*` files of the process it killed, or a recorded decision
+  to leave them.
 - **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
   (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
   10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
