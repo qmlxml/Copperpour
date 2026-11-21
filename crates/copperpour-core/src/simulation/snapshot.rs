@@ -148,13 +148,12 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
 /// an absolute path, and point every absolute reference in the copies at the
 /// copy, so kicad-cli reads only the copy. Relative `Sim.Library` values are
 /// made absolute against `model_dir`, the project folder, because kicad-cli
-/// resolves them against the folder of the file it is given. Shared by the
-/// simulation's snapshot and `run_erc`.
+/// resolves them against the folder of the file it is given.
 ///
 /// Checked rather than assumed: if a copied sheet still names a copied sheet
 /// by its path in the project, the copy is refused, since kicad-cli would
 /// read that file instead.
-pub(crate) fn copy_every_sheet(
+fn copy_every_sheet(
     root: &Path,
     hierarchy: crate::sheet_copy::SheetHierarchy,
     into: &Path,
@@ -295,7 +294,7 @@ fn relative_path(from: &Path, to: &Path) -> String {
 /// Rewrite project-relative `Sim.Library` values to live absolute paths, so
 /// KiCad's resolver finds model files the snapshot does not carry. 15 of
 /// KiCad's 18 simulation demos exit 2 without this.
-pub(crate) fn absolute_sim_libraries(source: &str, project_dir: &Path) -> String {
+fn absolute_sim_libraries(source: &str, project_dir: &Path) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find(SIM_LIBRARY_PROPERTY) {

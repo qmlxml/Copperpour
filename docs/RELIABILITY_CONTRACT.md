@@ -56,10 +56,13 @@ Pure documentation or mechanical changes need no invented runtime test matrix.
 - **Mutation:** preflight what can be checked before writing. Preserve unrelated
   objects and content. Named exception: `run_erc` runs kicad-cli on the project,
   which creates `<project>.kicad_prl` (KiCad's per-user view settings) when there is
-  none and may rewrite one from another KiCad version; a kicad-cli killed past its
-  limit leaves the project's lock file, which the error names. ERC on a private copy
-  could not be made to report what it reports on the project
-  (`docs/development/2026-11-21-02-ERC_on_a_copy.md`). State atomic or partial batch semantics explicitly;
+  none, and may rewrite an existing one written for another schema version or
+  holding a value kicad-cli does not accept; a kicad-cli killed past its limit
+  leaves the project's lock file, which the error names. ERC on a private copy
+  reported differently from the project in each of three reviews, and no exact
+  per-call check exists to catch such differences
+  (`docs/development/2026-11-21-02-ERC_on_a_copy.md`). State atomic or partial batch
+  semantics explicitly;
   preserve compatibility or document the migration. Report any applied work
   when a later step fails.
 - **Evidence:** derive completion fields from observed results. Unsupported or
