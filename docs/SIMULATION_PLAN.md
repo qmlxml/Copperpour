@@ -480,6 +480,8 @@ Failure matrix. Decision: **one new error kind plus the existing envelope.** Add
 | Library will not load, wrong protocol, no worker in this mode | `engine_load_failed` |
 | Netlist export fails or times out | `netlist_export_failed` or `netlist_export_timed_out`, with reporter text |
 | Sheet outside the project | `sheet_outside_project` |
+| Sheet missing, unreadable, unresolvable or in a cycle; or kicad-cli loaded different sheet files from the snapshot's (2026-11-21) | `sheet_hierarchy_invalid` |
+| Reading and copying the sheets did not finish within 300 s, or too many earlier reads are still blocked (2026-11-21) | `netlist_export_timed_out` |
 | Preflight refusal | The finding's code from section 2.2 |
 | Circuit does not parse | `circuit_not_parsed`. A log line is echoed only if none of its words start a word found only in model files, and hidden lines are counted. A value computed from a model parameter cannot be recognised, so it can still show [verified: run E89] |
 | Library fatal error at any stage | `engine_failed` |

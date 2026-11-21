@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use super::cli;
 use super::sch_connectivity::net_graph_for;
-use crate::sheet_copy::{copy_hierarchy, sheet_hierarchy, SheetHierarchy, WALK_TIMEOUT};
+use crate::sheet_copy::{
+    copy_hierarchy, run_walk, sheet_disagreements, sheet_hierarchy, WalkFailure,
+};
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
@@ -686,31 +688,27 @@ async fn hierarchy_netlist_summary(
             sch_path.display()
         )));
     }
-    // The walk reads and parses every sheet, so it runs off the async workers.
-    // The temporary folder is created and owned inside the task: if this call
-    // is dropped while the task runs, the task still removes what it made.
+    // The walk reads and parses every sheet, so it runs off the async workers
+    // (`run_walk`). The temporary folder is created and owned inside the task:
+    // if this call is dropped while the task runs, the task still removes
+    // what it made.
     let root = sch_path.to_path_buf();
-    let walk = tokio::task::spawn_blocking(move || {
+    let copied = run_walk(move || {
         let staging = tempfile::Builder::new()
             .prefix("copperpour-netlist-")
             .tempdir()?;
         let hierarchy = sheet_hierarchy(&root)?;
         let copied_root = copy_hierarchy(&root, &hierarchy, &staging.path().join("project"), None)?;
-        Ok::<_, anyhow::Error>((staging, copied_root, hierarchy))
-    });
-    let copied = match tokio::time::timeout(WALK_TIMEOUT, walk).await {
-        Ok(joined) => joined?,
-        Err(_) => {
-            return Ok(CallToolResult::error(format!(
-                "Reading and copying the schematic's sheets did not finish within {} s; a sheet \
-                 file may be on a storage device or network share that does not respond. \
-                 kicad-cli was not run.",
-                WALK_TIMEOUT.as_secs()
-            )))
-        }
-    };
+        Ok((staging, copied_root, hierarchy))
+    })
+    .await;
     let (staging, copied_root, hierarchy) = match copied {
         Ok(copied) => copied,
+        Err(error) if error.downcast_ref::<WalkFailure>().is_some() => {
+            return Ok(CallToolResult::error(format!(
+                "{error:#}. kicad-cli was not run."
+            )))
+        }
         Err(error) => {
             return Ok(CallToolResult::error(format!(
                 "Could not copy the schematic for kicad-cli: {error:#}"
@@ -776,7 +774,7 @@ async fn hierarchy_netlist_summary(
             ),
         }));
     }
-    let disagreements = sheet_disagreements(&source, &hierarchy);
+    let disagreements = sheet_disagreements(&source, &hierarchy.file_names);
     if !disagreements.is_empty() {
         warnings.push(json!({
             "code": "sheet_files_disagree",
@@ -819,49 +817,6 @@ async fn hierarchy_netlist_summary(
     }
     summary["warnings"] = json!(warnings);
     Ok(CallToolResult::json(&summary))
-}
-
-/// Sheet file names on only one side of: the sheets kicad-cli lists in the
-/// netlist's `(design (sheet … (title_block (source "<file name>"))))`, and
-/// the sheets the walk met. kicad-cli records only the file name, without
-/// its folder, so a sheet resolved to the right name in the wrong folder is
-/// not caught here. Names the walk could not resolve are left out: they are
-/// already reported.
-fn sheet_disagreements(netlist: &str, hierarchy: &SheetHierarchy) -> Vec<String> {
-    let Ok(root) = parse_sexp(netlist) else {
-        return Vec::new();
-    };
-    let export = if root.head() == Some("export") {
-        &root
-    } else {
-        match root.find("export") {
-            Some(export) => export,
-            None => return Vec::new(),
-        }
-    };
-    let loaded: std::collections::BTreeSet<String> = export
-        .find("design")
-        .map(|design| design.find_all("sheet"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|sheet| sheet.find("title_block")?.find_str("source"))
-        .filter_map(|source| {
-            Path::new(source)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .collect();
-    let mut items: Vec<String> = loaded
-        .difference(&hierarchy.file_names)
-        .map(|name| format!("{name}: loaded by kicad-cli, not found to copy"))
-        .collect();
-    items.extend(
-        hierarchy
-            .file_names
-            .difference(&loaded)
-            .map(|name| format!("{name}: found to copy, not loaded by kicad-cli")),
-    );
-    items
 }
 
 /// The project's root schematic, when it exists beside `file` and is a
@@ -1803,6 +1758,8 @@ mod netlist_summary_tests {
         let root = project.join("top.kicad_sch");
         let hierarchy = sheet_hierarchy(&root).unwrap();
         assert_eq!(hierarchy.copied, vec![root.clone()]);
+        // The summary leaves it where it is, for kicad-cli to read.
+        assert_eq!(hierarchy.in_place, vec![shared.clone()]);
         // Its own sheets are still checked.
         assert_eq!(hierarchy.missing, vec![library.join("gone.kicad_sch")]);
         let into = tmp.path().join("copy");
@@ -2045,11 +2002,16 @@ mod netlist_summary_tests {
             text.push_str("))");
             text
         };
-        assert!(
-            sheet_disagreements(&netlist(&["top.kicad_sch", "a.kicad_sch"]), &hierarchy).is_empty()
-        );
+        assert!(sheet_disagreements(
+            &netlist(&["top.kicad_sch", "a.kicad_sch"]),
+            &hierarchy.file_names
+        )
+        .is_empty());
         assert_eq!(
-            sheet_disagreements(&netlist(&["top.kicad_sch", "_a.kicad_sch"]), &hierarchy),
+            sheet_disagreements(
+                &netlist(&["top.kicad_sch", "_a.kicad_sch"]),
+                &hierarchy.file_names
+            ),
             vec![
                 "_a.kicad_sch: loaded by kicad-cli, not found to copy",
                 "a.kicad_sch: found to copy, not loaded by kicad-cli",

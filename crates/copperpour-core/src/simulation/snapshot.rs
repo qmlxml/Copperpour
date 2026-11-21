@@ -7,7 +7,7 @@
 //! sheet named by an absolute path inside the project is copied too, and the
 //! copy names it there; one outside the project is refused.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 const SIM_LIBRARY_PROPERTY: &str = "(property \"Sim.Library\" \"";
@@ -27,6 +27,9 @@ pub(crate) struct Snapshot {
     /// Editor locks seen on the live project. They are disclosed, not refused:
     /// the snapshot reads saved files, so a lock means they may be stale.
     pub locks_present: Vec<PathBuf>,
+    /// The file name of every sheet the walk met, to compare with the sheets
+    /// kicad-cli says it loaded (`sheet_copy::sheet_disagreements`).
+    pub sheet_file_names: std::collections::BTreeSet<String>,
 }
 
 /// Copy `root` and its sub-sheets into `into`, keeping their relative layout.
@@ -40,7 +43,9 @@ pub(crate) struct Snapshot {
 /// named in a way the walk cannot resolve, part of a cycle, or outside the
 /// project folder.
 pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
-    use crate::sheet_copy::{copy_destinations, copy_hierarchy, sheet_hierarchy, written_absolute};
+    use crate::sheet_copy::{
+        copy_destinations, copy_hierarchy, sheet_hierarchy, written_absolute, SheetHierarchyInvalid,
+    };
     let project_dir = root
         .canonicalize()
         .with_context(|| format!("cannot resolve schematic {}", root.display()))?
@@ -54,28 +59,35 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
 
     let hierarchy = sheet_hierarchy(root)?;
     let list = |items: &[String]| items.join("; ");
+    let invalid = |message: String| anyhow::Error::new(SheetHierarchyInvalid(message));
     if !hierarchy.missing.is_empty() {
         let missing: Vec<String> = hierarchy
             .missing
             .iter()
             .map(|path| path.display().to_string())
             .collect();
-        bail!("sheet files do not exist: {}", list(&missing));
+        return Err(invalid(format!(
+            "sheet files do not exist: {}",
+            list(&missing)
+        )));
     }
     if !hierarchy.unread.is_empty() {
-        bail!("sheet files cannot be read: {}", list(&hierarchy.unread));
+        return Err(invalid(format!(
+            "sheet files cannot be read: {}",
+            list(&hierarchy.unread)
+        )));
     }
     if !hierarchy.unresolved.is_empty() {
-        bail!(
+        return Err(invalid(format!(
             "sheet file names cannot be resolved: {}",
             list(&hierarchy.unresolved)
-        );
+        )));
     }
     if !hierarchy.cycles.is_empty() {
-        bail!(
+        return Err(invalid(format!(
             "sheet hierarchy contains a cycle: {}",
             list(&hierarchy.cycles)
-        );
+        )));
     }
     // Compared as written, as the walk lists them, so a sub-folder that is a
     // link to elsewhere is still part of the project; and resolved, so a sheet
@@ -123,9 +135,13 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
     }
     let (destinations, _) = copy_destinations(root, &hierarchy.copied, into)?;
     let variables = &hierarchy.variables;
-    let rewrite = |_file: &Path, source: &str| {
+    let rewrite = |file: &Path, source: &str| {
         let text = absolute_sim_libraries(source, &written_dir);
-        redirect_sheet_files(&text, variables, &destinations)
+        let folder = destinations
+            .get(file)
+            .and_then(|copy| copy.parent())
+            .unwrap_or(into);
+        redirect_sheet_files(&text, variables, &destinations, folder)
     };
     let root_sheet = copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
     // Checked rather than assumed: a reference the rewrite did not reach
@@ -136,12 +152,12 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
             .into_iter()
             .find(|path| destinations.contains_key(path))
         {
-            bail!(
+            return Err(invalid(format!(
                 "the copy of sheet {} still names {} by its path in the project, so kicad-cli \
                  would read that file instead of its copy",
                 original.display(),
                 missed.display()
-            );
+            )));
         }
     }
 
@@ -159,6 +175,7 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
     Ok(Snapshot {
         root_sheet,
         locks_present,
+        sheet_file_names: hierarchy.file_names.clone(),
     })
 }
 
@@ -209,14 +226,18 @@ fn absolute_references(
         .collect()
 }
 
-/// `text` with every sheet file name that is an absolute path to one of
-/// `destinations`' keys replaced by that key's copy. The name is resolved as
-/// the walk resolves it (text variables, separators, `..`), so the spelling
-/// in the file does not matter.
+/// `text`, the copy of a sheet in `folder`, with every sheet file name that
+/// is an absolute path to one of `destinations`' keys replaced by the path
+/// of that key's copy relative to `folder`. The name is resolved as the walk
+/// resolves it (text variables, separators, `..`), so its spelling in the file
+/// does not matter. The path is relative so that the copied text does not
+/// hold the copy's temporary folder, which differs on every run and would
+/// change the simulation's `inputs_hash`.
 fn redirect_sheet_files(
     text: &str,
     variables: &std::collections::HashMap<String, String>,
     destinations: &std::collections::BTreeMap<PathBuf, PathBuf>,
+    folder: &Path,
 ) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -232,12 +253,28 @@ fn redirect_sheet_files(
         if let Some(copy) = target {
             out.push_str(&text[last..span.start]);
             // KiCad writes sheet file names with forward slashes.
-            out.push_str(&escape(&copy.to_string_lossy().replace('\\', "/")));
+            out.push_str(&escape(&relative_path(folder, copy)));
             last = span.end;
         }
     }
     out.push_str(&text[last..]);
     out
+}
+
+/// `to` relative to the folder `from`, with forward slashes, as KiCad writes a
+/// sheet file name. Both are inside the snapshot folder, so they share a
+/// prefix.
+fn relative_path(from: &Path, to: &Path) -> String {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); from.len() - shared];
+    parts.extend(
+        to[shared..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
 }
 
 /// Rewrite project-relative `Sim.Library` values to live absolute paths, so
@@ -493,6 +530,10 @@ mod tests {
         assert!(format!("{error:#}").contains("cycle"), "{error:#}");
     }
 
+    /// A sheet used at two places is not a cycle, so it is not refused. That
+    /// would be wrong if one use were inside the other, which
+    /// `a_sheet_cycle_is_an_error` and `a_sheet_that_names_itself_is_an_error`
+    /// cover.
     #[test]
     fn a_reused_sheet_is_copied_once_without_being_a_cycle() {
         let project = tempfile::tempdir().unwrap();
@@ -604,14 +645,19 @@ mod tests {
         assert!(out.path().join("sub/b.kicad_sch").is_file());
         let copied_root = std::fs::read_to_string(&snapshot.root_sheet).unwrap();
         let slashed = |path: &Path| escape(&path.to_string_lossy().replace('\\', "/"));
-        let copy = slashed(&out.path().join("sub").join("a.kicad_sch"));
-        assert!(copied_root.contains(&copy), "{copied_root}");
+        // Relative to the copied root, so the copy holds no temporary path.
+        assert!(copied_root.contains("\"sub/a.kicad_sch\""), "{copied_root}");
         assert!(!copied_root.contains(&slashed(&child)), "{copied_root}");
+        assert!(!copied_root.contains(&slashed(out.path())), "{copied_root}");
     }
 
     /// The redirect resolves each sheet file name as the walk does, so a
     /// name laid out over several lines, with a doubled separator, or also
-    /// reached by a relative path elsewhere, still names the copy.
+    /// reached by a relative path elsewhere, still names the copy. The
+    /// relative name is left as written, which is right because the copy keeps
+    /// the folder layout; it would be wrong for a `..` leading outside the
+    /// folders the copy keeps, which `copy_destinations` prevents by keeping
+    /// every copied sheet below one common folder.
     #[test]
     fn every_spelling_of_an_absolute_sheet_name_is_redirected() {
         let project = tempfile::tempdir().unwrap();
@@ -654,10 +700,41 @@ mod tests {
             absolute_references(text, &variables),
             vec![PathBuf::from("/p/sub/a.kicad_sch")]
         );
-        let redirected = redirect_sheet_files(text, &variables, &destinations);
+        let redirected = redirect_sheet_files(text, &variables, &destinations, Path::new("/copy"));
+        assert!(redirected.contains("\"sub/a.kicad_sch\""), "{redirected}");
         assert!(absolute_references(&redirected, &variables)
             .iter()
             .all(|path| !destinations.contains_key(path)));
+    }
+
+    /// Two snapshots of one project in two temporary folders hold the same
+    /// bytes, so the simulation's `inputs_hash` does not change between runs.
+    /// It would change if a copied sheet held the snapshot's own folder, as
+    /// an absolute redirect did before review 3.
+    #[test]
+    fn two_snapshots_of_one_project_hold_the_same_bytes() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("sub")).unwrap();
+        let child = project.path().join("sub").join("a.kicad_sch");
+        std::fs::write(&child, sheet(&[("B", "b.kicad_sch")])).unwrap();
+        std::fs::write(project.path().join("sub/b.kicad_sch"), sheet(&[])).unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("A", &child.to_string_lossy())])).unwrap();
+        let read_all = |dir: &Path| {
+            let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+            for relative in ["top.kicad_sch", "sub/a.kicad_sch", "sub/b.kicad_sch"] {
+                files.push((
+                    relative.to_string(),
+                    std::fs::read(dir.join(relative)).unwrap(),
+                ));
+            }
+            files
+        };
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        take_snapshot(&root, first.path()).unwrap();
+        take_snapshot(&root, second.path()).unwrap();
+        assert_eq!(read_all(first.path()), read_all(second.path()));
     }
 
     #[test]
@@ -716,7 +793,9 @@ mod tests {
     /// Paths are compared as written, so a sub-folder that is a link to a
     /// folder elsewhere is part of the project, as KiCad reads it; and as
     /// resolved, so a project opened through a link still owns a sheet named
-    /// by its resolved path.
+    /// by its resolved path. Not refusing would be wrong for a sheet outside
+    /// the project by both its written and resolved paths, which
+    /// `a_sheet_outside_the_project_is_refused` covers.
     #[cfg(unix)]
     #[test]
     fn linked_folders_are_judged_as_kicad_reads_them() {

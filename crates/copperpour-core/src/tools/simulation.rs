@@ -665,12 +665,23 @@ async fn usable_engine(
 
 fn export_failure(error: &anyhow::Error) -> CallToolResult {
     let message = export_detail(&format!("{error:#}"));
+    // From the error's type, not its text: the timeout text changed once
+    // (kicad-cli timeouts step, 2026-11-21) and took the reason with it.
     let reason = if error
         .downcast_ref::<snapshot::SheetOutsideProject>()
         .is_some()
     {
         "sheet_outside_project"
-    } else if message.contains("kicad-cli timed out") {
+    } else if error
+        .downcast_ref::<crate::sheet_copy::SheetHierarchyInvalid>()
+        .is_some()
+    {
+        "sheet_hierarchy_invalid"
+    } else if error
+        .downcast_ref::<crate::sheet_copy::WalkFailure>()
+        .is_some()
+        || error.downcast_ref::<cli::CliTimedOut>().is_some()
+    {
         "netlist_export_timed_out"
     } else {
         "netlist_export_failed"
@@ -1490,6 +1501,48 @@ fn trouble_instance_in(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod export_failure_tests {
+    use super::*;
+
+    fn reason(error: anyhow::Error) -> String {
+        let text = serde_json::to_string(&export_failure(&error)).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let inner: Value =
+            serde_json::from_str(body["content"][0]["text"].as_str().unwrap()).unwrap();
+        inner["error"]["reason"].as_str().unwrap().to_string()
+    }
+
+    /// Reasons come from the error's type, not its text: the kicad-cli
+    /// timeout text changed once and took the reason with it.
+    #[test]
+    fn each_export_failure_gets_its_reason_from_its_type() {
+        assert_eq!(
+            reason(crate::sheet_copy::SheetHierarchyInvalid("a cycle".into()).into()),
+            "sheet_hierarchy_invalid"
+        );
+        assert_eq!(
+            reason(crate::sheet_copy::WalkFailure::TooManyRunning { running: 8 }.into()),
+            "netlist_export_timed_out"
+        );
+        assert_eq!(
+            reason(
+                anyhow::Error::new(cli::CliTimedOut {
+                    limit: std::time::Duration::from_secs(600),
+                    process: cli::TimedOutProcess::Stopped,
+                    on_project: false,
+                })
+                .context("export")
+            ),
+            "netlist_export_timed_out"
+        );
+        assert_eq!(
+            reason(anyhow::anyhow!("kicad-cli exited with 2")),
+            "netlist_export_failed"
+        );
+    }
+}
+
+#[cfg(test)]
 mod trouble_message_tests {
     use super::*;
 
@@ -1813,35 +1866,29 @@ async fn inspect_design(
     schematic: &Path,
     inputs: &DesignInputs<'_>,
 ) -> anyhow::Result<Design> {
-    let scratch = tempfile::Builder::new()
-        .prefix("copperpour-sim-export-")
-        .tempdir()?;
-    let source = scratch.path().join("src");
-    std::fs::create_dir(&source)?;
     // The walk, the copy, the hash and the exclusion flags read and parse
-    // every sheet, so they run on a blocking thread under a time limit, as
-    // the netlist summary's walk does. The flags come from the snapshot's own
-    // sheet files, so other sessions need not wait for this parse (step 4b
-    // review 2); the export lock below covers the export and its includes.
-    let prepared = {
+    // every sheet, so they run on a blocking thread under a time limit
+    // (`sheet_copy::run_walk`), as the netlist summary's walk does. The
+    // temporary folder is created and owned inside the task: if this call is
+    // dropped or gives up while the task runs, the task still removes what it
+    // made. The flags come from the snapshot's own sheet files, so other
+    // sessions need not wait for this parse (step 4b review 2); the export
+    // lock below covers the export and its includes.
+    let (scratch, snapshot, sources_hash, exclusions) = {
         let schematic = schematic.to_path_buf();
-        let source = source.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::sheet_copy::run_walk(move || {
+            let scratch = tempfile::Builder::new()
+                .prefix("copperpour-sim-export-")
+                .tempdir()?;
+            let source = scratch.path().join("src");
+            std::fs::create_dir(&source)?;
             let snapshot = snapshot::take_snapshot(&schematic, &source)?;
             let sources_hash = hash_sources(&source)?;
             let exclusions = sim_exclusions(&source);
-            Ok::<_, anyhow::Error>((snapshot, sources_hash, exclusions))
+            Ok((scratch, snapshot, sources_hash, exclusions))
         })
+        .await?
     };
-    let (snapshot, sources_hash, exclusions) =
-        match tokio::time::timeout(crate::sheet_copy::WALK_TIMEOUT, prepared).await {
-            Ok(joined) => joined??,
-            Err(_) => anyhow::bail!(
-                "reading and copying the schematic's sheets did not finish within {} s; a sheet \
-                 file may be on a storage device or network share that does not respond",
-                crate::sheet_copy::WALK_TIMEOUT.as_secs()
-            ),
-        };
     let project_dir = schematic
         .canonicalize()?
         .parent()
@@ -1856,6 +1903,20 @@ async fn inspect_design(
         inputs.export_timeout,
     )
     .await?;
+    // Checked against kicad-cli's own list of the sheets it loaded, as the
+    // netlist summary is: any difference between the walk and KiCad (a
+    // top-level sheet entry KiCad reads differently, say) would make the
+    // simulation run on a design with sheets missing or listed twice.
+    let disagreements =
+        crate::sheet_copy::sheet_disagreements(&netlists.kicad, &snapshot.sheet_file_names);
+    if !disagreements.is_empty() {
+        return Err(crate::sheet_copy::SheetHierarchyInvalid(format!(
+            "kicad-cli loaded a different set of sheet files from the ones the snapshot found, so \
+             the simulation would run on a different design: {}",
+            disagreements.join("; ")
+        ))
+        .into());
+    }
     let kicad = kicad_netlist::parse(&netlists.kicad)?;
     let spice = SpiceNetlist::parse(&netlists.spice);
     let (allowed_roots, ignored_model_dirs) = allowed_roots(&project_dir, inputs.model_dirs);
@@ -3779,10 +3840,13 @@ mod tests {
             write_script(dir, "fake-kicad-cli", &body, "")
         }
 
+        /// Named for the rectifier demo, whose netlists the fake kicad-cli
+        /// copies: the simulation compares the sheets kicad-cli says it loaded
+        /// with the ones the snapshot found.
         fn project(dir: &Path) -> std::path::PathBuf {
-            let root = dir.join("top.kicad_sch");
+            let root = dir.join("rectifier.kicad_sch");
             std::fs::write(&root, sheet()).unwrap();
-            std::fs::write(dir.join("top.kicad_pro"), "{}").unwrap();
+            std::fs::write(dir.join("rectifier.kicad_pro"), "{}").unwrap();
             root
         }
 
@@ -3801,6 +3865,33 @@ mod tests {
 
             let calls = std::fs::read_to_string(tools.path().join("calls.log")).unwrap();
             assert_eq!(calls, "kicadsexpr\nspice\n");
+        }
+
+        /// kicad-cli's own list of the sheets it loaded must match the
+        /// snapshot's: here the fake netlist names `rectifier.kicad_sch`
+        /// while the project's root is `top.kicad_sch`, so the simulation is
+        /// refused rather than run on a different design.
+        #[tokio::test]
+        async fn a_netlist_from_other_sheets_than_the_snapshot_is_refused() {
+            let tools = tempfile::tempdir().unwrap();
+            let project_dir = tempfile::tempdir().unwrap();
+            let root = project_dir.path().join("top.kicad_sch");
+            std::fs::write(&root, sheet()).unwrap();
+            let fake = exporting_cli(tools.path());
+            let Err(error) = inspect_design(fake.to_str().unwrap(), &root, &no_inputs()).await
+            else {
+                panic!("the sheets differ");
+            };
+            assert!(
+                error
+                    .downcast_ref::<crate::sheet_copy::SheetHierarchyInvalid>()
+                    .is_some(),
+                "{error:#}"
+            );
+            let refusal = export_failure(&error);
+            let text = serde_json::to_string(&refusal).unwrap();
+            assert!(text.contains("sheet_hierarchy_invalid"), "{text}");
+            assert!(text.contains("rectifier.kicad_sch"), "{text}");
         }
 
         #[tokio::test]

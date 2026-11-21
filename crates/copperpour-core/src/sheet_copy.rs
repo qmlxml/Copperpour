@@ -23,13 +23,14 @@ use std::path::{Path, PathBuf};
 ///   through two folders (a symbolic link) is read in both, with its own
 ///   sheets resolved against each.
 pub(crate) struct SheetHierarchy {
-    /// Files to copy, with their absolute paths as written. A file reached
-    /// only through an absolute sheet path is not listed: the copy names it
-    /// by the same absolute path, so kicad-cli reads it where it is.
+    /// Files reached through relative sheet paths, with their absolute paths
+    /// as written: [`copy_hierarchy`] copies these.
     pub(crate) copied: Vec<PathBuf>,
-    /// Files reached only through an absolute sheet path (or below one),
-    /// which kicad-cli reads where they are. A file also reached through a
-    /// relative path is in `copied` alone.
+    /// Files reached only through an absolute sheet path (or below one). A
+    /// file also reached through a relative path is in `copied` alone. Each
+    /// tool decides: the netlist summary leaves these where they are, since
+    /// the copy names them by the same absolute path; the simulation copies
+    /// them and points the copy's references at the copies.
     pub(crate) in_place: Vec<PathBuf>,
     /// Sheets that name a sheet containing them, with the path of sheets
     /// that leads there; the repeated sheet is not followed again.
@@ -90,6 +91,78 @@ fn bounded(items: &mut Vec<String>) {
 /// read from a network share whose server stopped answering can block
 /// without end; the thread stays blocked, but the call is answered.
 pub(crate) const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How many walks may run at once, counting those whose call already gave
+/// up on them. Each one holds a thread of tokio's blocking pool (512
+/// threads), which other tools need too, so a walk blocked on a storage
+/// device that does not answer must not be followed by more without limit.
+pub(crate) const MAX_WALKS_RUNNING: usize = 8;
+
+static WALKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Why [`run_walk`] gave no result.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WalkFailure {
+    #[error(
+        "reading and copying the schematic's sheets did not finish within {limit} s; a sheet \
+         file may be on a storage device or network share that does not respond. The thread \
+         reading it stays blocked until the read returns ({running} such reads are running now, \
+         of at most {MAX_WALKS_RUNNING})"
+    )]
+    TimedOut { limit: u64, running: usize },
+    #[error(
+        "{running} earlier reads of sheet files are still running, probably blocked on a storage \
+         device or network share that does not respond, so no further read is started until one \
+         ends; restoring the share, or restarting the server, ends them"
+    )]
+    TooManyRunning { running: usize },
+}
+
+/// A sheet hierarchy the simulation will not run on; the netlist summary
+/// reports the same problems as warnings.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SheetHierarchyInvalid(pub String);
+
+/// Run `work` (a walk and copy) on a blocking thread, giving up after
+/// [`WALK_TIMEOUT`], and counting it in [`WALKS_RUNNING`] until it ends.
+pub(crate) async fn run_walk<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    run_walk_with(&WALKS_RUNNING, MAX_WALKS_RUNNING, WALK_TIMEOUT, work).await
+}
+
+async fn run_walk_with<T: Send + 'static>(
+    counter: &'static std::sync::atomic::AtomicUsize,
+    max_running: usize,
+    limit: std::time::Duration,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Release(&'static std::sync::atomic::AtomicUsize);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+    let running = counter.fetch_add(1, SeqCst);
+    let release = Release(counter);
+    if running >= max_running {
+        return Err(WalkFailure::TooManyRunning { running }.into());
+    }
+    let task = tokio::task::spawn_blocking(move || {
+        let _release = release;
+        work()
+    });
+    match tokio::time::timeout(limit, task).await {
+        Ok(joined) => joined?,
+        Err(_) => Err(WalkFailure::TimedOut {
+            limit: limit.as_secs(),
+            running: counter.load(SeqCst),
+        }
+        .into()),
+    }
+}
 
 /// More sheet files than any real design has. A symbolic link that names its
 /// own folder makes the paths grow with each level; the system's limit on
@@ -378,6 +451,51 @@ pub(crate) fn expand_text_variables(
     Ok(out)
 }
 
+/// Sheet file names on only one side of: the sheets kicad-cli lists in the
+/// netlist's `(design (sheet … (title_block (source "<file name>"))))`, and
+/// the sheets the walk met. kicad-cli records only the file name, without
+/// its folder, so a sheet resolved to the right name in the wrong folder is
+/// not caught here. Names the walk could not resolve are left out: they are
+/// already reported.
+pub(crate) fn sheet_disagreements(
+    netlist: &str,
+    walked: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let Ok(root) = parse_sexp(netlist) else {
+        return Vec::new();
+    };
+    let export = if root.head() == Some("export") {
+        &root
+    } else {
+        match root.find("export") {
+            Some(export) => export,
+            None => return Vec::new(),
+        }
+    };
+    let loaded: std::collections::BTreeSet<String> = export
+        .find("design")
+        .map(|design| design.find_all("sheet"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|sheet| sheet.find("title_block")?.find_str("source"))
+        .filter_map(|source| {
+            Path::new(source)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    let mut items: Vec<String> = loaded
+        .difference(walked)
+        .map(|name| format!("{name}: loaded by kicad-cli, not found to copy"))
+        .collect();
+    items.extend(
+        walked
+            .difference(&loaded)
+            .map(|name| format!("{name}: found to copy, not loaded by kicad-cli")),
+    );
+    items
+}
+
 /// Copy the files of `hierarchy` (whose root is `root`) into `into`, and
 /// return the copied root, so that kicad-cli can read the design without
 /// writing into the user's project.
@@ -490,6 +608,53 @@ mod tests {
         }
         text.push_str(")\n");
         text
+    }
+
+    /// A walk past its limit is answered with the count of reads still
+    /// running; while that count is at its limit, no further walk starts.
+    /// Starting none is right then, since each blocked read holds a thread
+    /// other tools need; it would be wrong while a slot is free, which the
+    /// last call checks once the blocked reads end.
+    #[tokio::test]
+    async fn blocked_walks_are_counted_and_limited() {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        let blocked = |wait: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>| {
+            move || {
+                let _ = wait.lock().unwrap().recv();
+                Ok(())
+            }
+        };
+        let limit = std::time::Duration::from_millis(200);
+        let error = run_walk_with(&COUNTER, 1, limit, blocked(wait.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<WalkFailure>(),
+                Some(WalkFailure::TimedOut { running: 1, .. })
+            ),
+            "{error:#}"
+        );
+        let error = run_walk_with(&COUNTER, 1, limit, || Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<WalkFailure>(),
+                Some(WalkFailure::TooManyRunning { running: 1 })
+            ),
+            "{error:#}"
+        );
+        release.send(()).unwrap();
+        for _ in 0..100 {
+            if COUNTER.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        run_walk_with(&COUNTER, 1, limit, || Ok(())).await.unwrap();
     }
 
     /// A chain 2,000 sheets deep in which every sheet also names a shared

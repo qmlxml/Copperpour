@@ -203,3 +203,82 @@ Found while running the workspace tests after this pass:
 
 `scripts/run_live_tests.sh all` passed: 50 of 50 simulation live tests, and 9 of 9 DRC, summary and
 snapshot live tests.
+
+Note on fix pass 1, finding 1: its sentence "A reference spelled differently from the resolved path,
+with `..` or a text variable, is left as written" no longer holds. Fix pass 2 replaced that text
+replacement with resolution of each name.
+
+## Review 3 (intent and liveness) and fix pass 3
+
+**The intent was confirmed.** Leaving absolute sheets to be read in place is the defect review 1
+found. Refusing them would refuse designs that KiCad simulates. Measured on kicad-cli 10.0.7, on
+pic_programmer with its sub-sheet named by an absolute path: the redirect changes nothing a user
+sees.
+- The SPICE deck is byte-identical between a run on the project and a run on the redirected copy.
+- The sheets' `(source …)` entries hold file names only.
+- Exclusion matching uses UUIDs, so it is unaffected.
+
+Findings and fixes:
+1. **The simulation's `inputs_hash` changed on every run for a project with an absolute sheet
+   (medium).** The redirect wrote the copy's random temporary path into the copied sheet, which the
+   hash covers.
+   - Fixed: the redirect writes the copy's path relative to the copied parent sheet's folder, with
+     forward slashes.
+   - Test: `two_snapshots_of_one_project_hold_the_same_bytes`.
+2. **kicad-cli 10.0.7 reads a `top_level_sheets` entry differently from the walk (medium; one
+   measurement).**
+   - With `sub/second.kicad_sch`, or an absolute path, kicad-cli loaded no second sheet, and listed
+     the root's parts twice (130 components). It appears to use only the file name, looked up in
+     the project folder. The walk resolves the whole entry.
+   - The simulation, unlike the summary, had no comparison with what kicad-cli loaded, so it would
+     have run on the doubled netlist.
+   - Fixed in general: after the export, the simulation compares the sheet file names the snapshot
+     found with the sheets kicad-cli lists in its netlist (`sheet_copy::sheet_disagreements`, moved
+     there from `sch_export.rs`). It refuses on any difference, with `sheet_hierarchy_invalid`
+     naming each file. This catches the top-level entry case and any other place where the walk and
+     KiCad differ, without modelling KiCad's rule from one measurement.
+   - Test: `a_netlist_from_other_sheets_than_the_snapshot_is_refused`.
+   - The fake kicad-cli tests' project is renamed `rectifier.kicad_sch`, after the demo whose
+     netlists the fake copies, so its netlist matches the snapshot.
+3. **The copied `.kicad_pro` is not rewritten.** A `top_level_sheets` entry holding the project's
+   absolute path survives into the copy. That is harmless only because kicad-cli 10.0.7 uses the
+   entry's file name (finding 2). If it ever read the whole path, the comparison of finding 2 would
+   refuse the run.
+4. **The new refusals were all reported as `netlist_export_failed`, though kicad-cli never ran.**
+   - Fixed: `SheetHierarchyInvalid` is a typed error, and `export_failure` maps it to a new reason,
+     `sheet_hierarchy_invalid`. This covers missing, unreadable, unresolvable and cyclic sheets, a
+     copy that still names a project sheet, and a disagreement with kicad-cli.
+   - The reason is added to `docs/SIMULATION_PLAN.md`'s failure table and to the unreleased note
+     `docs/api-migrations/simulation-toolset.md`.
+   - The step log's earlier account was also too broad: a sheet that does not parse, and a name
+     that does not resolve, were refused before this change too. Only the 256 MB limit and the
+     clearer messages are new.
+5. **A walk timeout, and since the kicad-cli timeout step every kicad-cli timeout, got
+   `netlist_export_failed`.** `export_failure` matched the text "kicad-cli timed out", which that
+   step changed.
+   - Fixed: reasons come from the error's type. `WalkFailure` and `cli::CliTimedOut` map to
+     `netlist_export_timed_out`.
+   - Test: `each_export_failure_gets_its_reason_from_its_type`.
+6. **The `sheets_not_read` warning can no longer fire from a normal snapshot,** since the walk
+   refuses unreadable sheets first. Left in place; it still reports an I/O error on a copied file.
+7. **A walk timeout left a temporary folder behind.** The folder was created outside the blocking
+   task, and was then recreated by the abandoned thread. Fixed: it is created and owned inside the
+   task, as the summary does.
+8. **Abandoned blocking threads were neither reported nor counted (Rule B).** Each walk blocked on a
+   share that does not answer holds one of tokio's 512 blocking threads, which other tools need.
+   - Fixed: both tools run their walk through `sheet_copy::run_walk`. It counts walks until their
+     thread ends, refuses a new walk while 8 are still running, and says why. Its timeout message
+     gives the count.
+   - Test: `blocked_walks_are_counted_and_limited`.
+9. **Documentation.**
+   - The doc comments of `copied` and `in_place` now say that each tool decides about absolute
+     sheets.
+   - The `check_simulation_readiness` row of `tool-directory.md` says that it refuses what the
+     summary only warns about.
+   - This log records that fix pass 2 replaced fix pass 1's text replacement.
+10. **Rule A.**
+    - `every_spelling_of_an_absolute_sheet_name_is_redirected`,
+      `linked_folders_are_judged_as_kicad_reads_them` and
+      `a_reused_sheet_is_copied_once_without_being_a_cycle` now name the state in which not acting
+      would be wrong, and the test covering it.
+    - The summary's absolute-sheet test now pins `in_place`.
