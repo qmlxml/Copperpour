@@ -46,10 +46,17 @@ Each entry names where it was found, what is wrong, and the condition that close
 
 ## kicad-cli processes (plan step 4)
 
-- **A kicad-cli that never exits on a live project runs on with nothing reporting it** after the
-  timeout error. It is not killed on purpose, because a killed kicad-cli leaves the project's lock
-  file behind. Closing condition: a bounded cleanup that kills it and removes only the lock it
-  created, or the hung process reported outward.
+- **~~A kicad-cli that never exits on a live project runs on with nothing reporting it.~~ Fixed
+  2026-11-21** (review 3 of `docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`):
+  every kicad-cli past its limit is now killed, with its process group on Unix, and waited for. On
+  the user's project the error names the lock file the kill can leave and says that outputs may be
+  incomplete. The lock is not removed, because KiCad may have written one with the same contents
+  during the run. Measured on kicad-cli 10.0.7:
+  - the lock holds only the user and host name;
+  - a later kicad-cli ignores it;
+  - KiCad opens the project without asking, or, with another KiCad instance running, asks once
+    ("Open Anyway");
+  - SIGTERM does not make kicad-cli remove its lock.
 - **~~Manufacturing exports on a staged snapshot are not killed on timeout.~~ Fixed 2026-11-21**
   (`docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`): the Gerber, drill and
   JLCPCB position exports on the snapshot use the private-copy runner.
@@ -60,7 +67,10 @@ Each entry names where it was found, what is wrong, and the condition that close
   settings file itself is not damaged. Two such files from 12 and 15 November were found in that
   folder, with their origin unknown. This applies to every call that kills. A Gerber export also
   creates and deletes one temporary file per layer in the system temporary folder (read from
-  strace, review 2 of the same log), so a kill during a layer can leave that file too. Closing
+  strace, review 2 of the same log), so a kill during a layer can leave that file too. Since
+  kicad-cli is in its own process group, a Ctrl-C to a server run in a terminal does not reach it;
+  if the server then dies without running its cleanup, kicad-cli runs on, and a private copy it
+  works in is not removed (review 3). Closing
   condition: the killing runner removes the files of the process it killed, or a recorded decision
   to leave them.
 - **A cancelled MCP call sends a kill to kicad-cli on a private copy but does not wait for it**

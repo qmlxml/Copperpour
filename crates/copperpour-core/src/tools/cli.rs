@@ -409,25 +409,26 @@ fn cli_arg(path: &Path) -> Result<&str> {
     })
 }
 
-/// How one kicad-cli call is run: its time limit, and whether it is killed
-/// when it runs past it (only on a private copy; see [`run_cli_owned`]).
+/// How one kicad-cli call is run: its time limit, and whether it works on a
+/// private copy or on the user's own files. Either way it is killed past the
+/// limit (see [`run_cli_owned`]); on the user's files the timeout error also
+/// says what the kill can leave there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CliRun {
     timeout: Duration,
-    kill_on_timeout: bool,
+    on_private_copy: bool,
 }
 
 impl CliRun {
-    /// On the user's own files: left running past the limit, because a
-    /// killed kicad-cli leaves the project's lock file behind.
+    /// On the user's own files.
     pub(crate) const ON_PROJECT: Self = Self {
         timeout: LONG_TIMEOUT,
-        kill_on_timeout: false,
+        on_private_copy: false,
     };
-    /// On a copy nothing of the user's depends on: killed past the limit.
+    /// On a copy nothing of the user's depends on.
     pub(crate) const ON_PRIVATE_COPY: Self = Self {
         timeout: LONG_TIMEOUT,
-        kill_on_timeout: true,
+        on_private_copy: true,
     };
 }
 
@@ -444,10 +445,6 @@ impl CliRun {
     }
 }
 
-// Checked when compiling: only the private-copy run kills.
-const _: () =
-    assert!(!CliRun::ON_PROJECT.kill_on_timeout && CliRun::ON_PRIVATE_COPY.kill_on_timeout);
-
 /// How long a killed kicad-cli is waited for before the call returns.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
@@ -457,56 +454,70 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 pub(crate) struct CliTimedOut {
     pub limit: Duration,
     pub process: TimedOutProcess,
+    /// Whether it worked on the user's own files rather than a private copy.
+    pub on_project: bool,
 }
 
 /// What became of a kicad-cli that ran past its limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimedOutProcess {
-    /// Killed and seen to exit (calls on a private copy; see [`run_cli_owned`]).
+    /// Killed and seen to exit.
     Stopped,
     /// Sent a kill signal, but not seen to exit within [`KILL_WAIT`].
     KillUnconfirmed,
-    /// Left running, because it works on the user's own files and a killed
-    /// kicad-cli leaves the project's lock file behind.
-    LeftRunning,
 }
 
 impl std::fmt::Display for CliTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let limit = self.limit.as_secs_f64();
         match self.process {
-            TimedOutProcess::Stopped => {
-                write!(
-                    f,
-                    "kicad-cli did not finish within {limit} s and was stopped"
-                )
-            }
+            TimedOutProcess::Stopped => write!(
+                f,
+                "kicad-cli did not finish within {limit} s and was stopped"
+            )?,
             TimedOutProcess::KillUnconfirmed => write!(
                 f,
                 "kicad-cli did not finish within {limit} s; it was sent a kill signal but had \
-                 not exited {} s later, so it may still be running and its temporary folder \
-                 may be left behind",
+                 not exited {} s later, so it may still be running",
                 KILL_WAIT.as_secs()
-            ),
-            TimedOutProcess::LeftRunning => write!(
-                f,
-                "kicad-cli did not finish within {limit} s; it was left running, because \
-                 stopping it would leave the project's lock file behind"
-            ),
+            )?,
         }
+        if self.on_project {
+            // Measured on kicad-cli 10.0.7: the lock holds only the user and
+            // host name; a later kicad-cli ignores it; KiCad opens the project
+            // without asking, or, with another KiCad instance running, asks
+            // once ("Open Anyway"). It is not removed here: KiCad may have
+            // written a lock with the same contents during the run.
+            write!(
+                f,
+                ". Files it was writing may be incomplete. Its lock file \
+                 (~<project>.kicad_pro.lck beside the project) may remain; KiCad may then ask \
+                 before opening the project, and the file can be deleted when no KiCad has the \
+                 project open"
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for CliTimedOut {}
 
-/// [`run_cli_captured`], optionally killing the child on timeout. Only callers
-/// running on a private copy may ask for that: a killed `kicad-cli` strands its
-/// project lock, so killing one on a live project would leave the lock there.
+/// Run kicad-cli, and kill it (on Unix, its whole process group) and wait for
+/// it if it runs past `timeout_dur`.
+///
+/// Calls on the user's own files are killed too (decided 2026-11-21 in
+/// review 3, with an independent second opinion in agreement; see
+/// docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md). They
+/// used to be left running, because a killed kicad-cli leaves the project's
+/// lock file behind. That did not hold: dropping the call closed kicad-cli's
+/// output pipes, so one still printing progress died at its next line anyway,
+/// and one that never exited held the same lock with no limit and no report.
+/// `on_private_copy` only changes what the timeout error says.
 async fn run_cli_owned(
     cli: &str,
     args: &[&str],
     timeout_dur: Duration,
-    kill_on_timeout: bool,
+    on_private_copy: bool,
 ) -> Result<CliOutput> {
     info!("[BETA] kicad-cli {} {}", cli, args.join(" "));
 
@@ -517,18 +528,14 @@ async fn run_cli_owned(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Killed on timeout only on a private copy (see above). Merge note
-        // (step 4): step 2b had set this for every call; a killed kicad-cli on
-        // a live project leaves its lock behind, so the contributor's rule wins.
-        .kill_on_drop(kill_on_timeout);
+        // A cancelled call kills it too.
+        .kill_on_drop(true);
     // A killed process's own children are not killed with it: a configured
     // `kicad_cli` that is a wrapper script starting kicad-cli as a child would
-    // leave kicad-cli writing into a folder the caller then removes. In its
-    // own process group, the whole group is killed on timeout.
+    // leave kicad-cli running. In its own process group, the whole group is
+    // killed on timeout.
     #[cfg(unix)]
-    if kill_on_timeout {
-        cmd.process_group(0);
-    }
+    cmd.process_group(0);
 
     #[cfg(test)]
     let mut child = test_support::spawn_cli(&mut cmd)
@@ -538,61 +545,48 @@ async fn run_cli_owned(
         .spawn()
         .with_context(|| format!("Failed to spawn kicad-cli: {}", cli))?;
 
-    let output = if kill_on_timeout {
-        // Read the pipes here rather than through `wait_with_output`, which
-        // takes the child: on timeout it must be killed and waited for before
-        // the caller removes the private copy. On Windows a process still
-        // running in that folder makes the removal fail, and `TempDir` ignores
-        // the failure. The wait has its own limit, so a kicad-cli that cannot
-        // be ended leaves the folder behind rather than holding the call.
-        let mut stdout = child.stdout.take().context("kicad-cli has no stdout")?;
-        let mut stderr = child.stderr.take().context("kicad-cli has no stderr")?;
-        let finished = timeout(timeout_dur, async {
-            use tokio::io::AsyncReadExt;
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let (read_out, read_err) =
-                tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-            read_out?;
-            read_err?;
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>(std::process::Output {
-                status,
-                stdout: out,
-                stderr: err,
-            })
+    // Read the pipes here rather than through `wait_with_output`, which takes
+    // the child: on timeout it must be killed and waited for before the caller
+    // removes a private copy. On Windows a process still running in that
+    // folder makes the removal fail, and `TempDir` ignores the failure. The
+    // wait has its own limit, so a kicad-cli that cannot be ended is reported
+    // rather than holding the call.
+    let mut stdout = child.stdout.take().context("kicad-cli has no stdout")?;
+    let mut stderr = child.stderr.take().context("kicad-cli has no stderr")?;
+    let finished = timeout(timeout_dur, async {
+        use tokio::io::AsyncReadExt;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read_out, read_err) =
+            tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        read_out?;
+        read_err?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
         })
-        .await;
-        match finished {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                // Reading its output failed: end it before the caller removes
-                // the copy, as on a timeout.
-                kill_and_wait(&mut child).await;
-                return Err(error).context("kicad-cli process failed");
-            }
-            Err(_) => {
-                let process = if kill_and_wait(&mut child).await {
-                    TimedOutProcess::Stopped
-                } else {
-                    TimedOutProcess::KillUnconfirmed
-                };
-                return Err(CliTimedOut {
-                    limit: timeout_dur,
-                    process,
-                }
-                .into());
-            }
+    })
+    .await;
+    let output = match finished {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            // Reading its output failed: end it, as on a timeout.
+            kill_and_wait(&mut child).await;
+            return Err(error).context("kicad-cli process failed");
         }
-    } else {
-        match timeout(timeout_dur, child.wait_with_output()).await {
-            Ok(output) => output.with_context(|| "kicad-cli process failed")?,
-            Err(_) => {
-                return Err(CliTimedOut {
-                    limit: timeout_dur,
-                    process: TimedOutProcess::LeftRunning,
-                }
-                .into())
+        Err(_) => {
+            let process = if kill_and_wait(&mut child).await {
+                TimedOutProcess::Stopped
+            } else {
+                TimedOutProcess::KillUnconfirmed
+            };
+            return Err(CliTimedOut {
+                limit: timeout_dur,
+                process,
+                on_project: !on_private_copy,
             }
+            .into());
         }
     };
 
@@ -835,36 +829,39 @@ pub(crate) mod test_support {
         )
     }
 
-    /// On a live project, a kicad-cli that outlives its timeout is left
-    /// running. Not killing it is correct because a killed kicad-cli leaves
-    /// the project's lock file behind, and the project then stays locked. It
-    /// would be wrong on a private copy the caller is about to delete, which
-    /// the next test covers. It is also wrong for a kicad-cli that never exits:
-    /// that process then runs with nothing reporting it after the timeout
-    /// error. Recorded as deferred work in docs/BACKLOG.md.
+    /// On the user's project, a kicad-cli that outlives its timeout is killed
+    /// too, and the error says what the kill can leave in the project. It
+    /// used to be left running; see [`run_cli_owned`] for why that changed.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_timed_out_kicad_cli_on_a_live_project_is_not_killed() {
+    async fn a_timed_out_kicad_cli_on_a_live_project_is_killed_and_reported() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let cli = write_script(
             dir.path(),
             "fake-kicad-cli",
             &format!(
-                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 3\n",
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
                 pid_file.display()
             ),
             "@exit /b 0\r\n",
         );
-        let result = run_cli_captured(cli.to_str().unwrap(), &[], Duration::from_millis(300)).await;
-        assert!(
-            result.is_err(),
-            "the fake kicad-cli sleeps past the timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let Err(error) = run_cli_captured(cli.to_str().unwrap(), &[], Duration::from_secs(2)).await
+        else {
+            panic!("the fake kicad-cli sleeps past the timeout");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped);
+        assert!(timed_out.on_project);
+        let message = error.to_string();
+        assert!(message.contains("kicad_pro.lck"), "{message}");
+        assert!(message.contains("may be incomplete"), "{message}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
-        assert_ne!(stat.split_whitespace().nth(2), Some("Z"), "still running");
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kicad-cli (pid {}) still exists",
+            pid.trim()
+        );
     }
 
     /// On a private copy, a kicad-cli that outlives its timeout must be
@@ -1032,32 +1029,52 @@ wait
         );
     }
 
-    /// The same export on the user's own board leaves a timed-out kicad-cli
-    /// running. Not killing is right there: a killed kicad-cli leaves the
-    /// project's lock file behind, and the project stays locked. It would be
-    /// wrong on a private copy (the test above), and for a kicad-cli that
-    /// never exits, which then runs on unreported (recorded in
-    /// docs/BACKLOG.md, "kicad-cli processes").
+    /// A kicad-cli still printing progress when the limit passes is stopped
+    /// at once, not left to die at its next line of output. Before, the call
+    /// on the user's files dropped the pipes, and such a process died of
+    /// SIGPIPE at an unchosen moment while the error said it was left running
+    /// (measured on kicad-cli 10.0.7 in review 3).
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn exports_on_the_project_leave_a_timed_out_kicad_cli_running() {
+    async fn a_kicad_cli_still_writing_output_is_stopped_and_reported() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        let cli = sleeping_cli(dir.path(), &pid_file);
+        let cli = write_script(
+            dir.path(),
+            "talking-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nwhile true; do echo Plotted; sleep 0.2; done\n",
+                pid_file.display()
+            ),
+            "",
+        );
         let board = dir.path().join("board.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)").unwrap();
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let result = with_cli_limit(
             Duration::from_secs(2),
-            export_gerber_with(&cli, &board, &out, &["F.Cu"], CliRun::ON_PROJECT),
+            export_gerber_with(
+                cli.to_str().unwrap(),
+                &board,
+                &out,
+                &["F.Cu"],
+                CliRun::ON_PROJECT,
+            ),
         )
         .await;
-        assert!(result.is_err());
+        let Err(error) = result else {
+            panic!("the fake never finishes");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped);
+        assert!(timed_out.on_project, "{error:#}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap();
-        assert_ne!(stat.split_whitespace().nth(2), Some("Z"), "still running");
-        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kicad-cli (pid {}) still exists",
+            pid.trim()
+        );
     }
 
     /// kicad-cli takes its arguments as text. A board path that is not
@@ -1449,9 +1466,8 @@ pub async fn run_drc(cli: &str, pcb: &Path, refill_zones: bool) -> Result<DrcRep
     run_drc_with(cli, pcb, refill_zones, false).await
 }
 
-/// [`run_drc`] on a private copy of a board: kicad-cli is killed if it runs
-/// past its timeout. Only for copies no user project depends on, because a
-/// killed kicad-cli leaves its project lock behind (see [`run_cli_owned`]).
+/// [`run_drc`] on a private copy of a board, whose timeout error therefore
+/// says nothing about the user's project (see [`run_cli_owned`]).
 pub(crate) async fn run_drc_on_private_copy(
     cli: &str,
     pcb: &Path,
@@ -1464,13 +1480,13 @@ async fn run_drc_with(
     cli: &str,
     pcb: &Path,
     refill_zones: bool,
-    kill_on_timeout: bool,
+    on_private_copy: bool,
 ) -> Result<DrcReport> {
     let out_path = pcb.with_extension("drc.json");
     // The board first, so an error names the path the caller gave.
     let pcb_arg = cli_arg(pcb)?;
     let args = drc_args(cli_arg(&out_path)?, refill_zones, pcb_arg);
-    let output = run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
+    let output = run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
 
     let json_str = tokio::fs::read_to_string(&out_path)
         .await
@@ -1903,9 +1919,8 @@ pub async fn export_netlist(
     export_netlist_with(cli, schematic, output, format, false).await
 }
 
-/// [`export_netlist`] on a private copy of a project: kicad-cli is killed if it
-/// runs past its timeout. Only for copies no user project depends on, because
-/// a killed kicad-cli leaves its project lock behind (see [`run_cli_owned`]).
+/// [`export_netlist`] on a private copy of a project, whose timeout error
+/// therefore says nothing about the user's project (see [`run_cli_owned`]).
 pub(crate) async fn export_netlist_on_private_copy(
     cli: &str,
     schematic: &Path,
@@ -1920,7 +1935,7 @@ async fn export_netlist_with(
     schematic: &Path,
     output: &Path,
     format: &str,
-    kill_on_timeout: bool,
+    on_private_copy: bool,
 ) -> Result<()> {
     // Map friendly names to v10 format values
     let lower = format.to_lowercase();
@@ -1944,7 +1959,7 @@ async fn export_netlist_with(
         v10_format,
         cli_arg(schematic)?,
     ];
-    run_cli_owned(cli, &args, LONG_TIMEOUT, kill_on_timeout).await?;
+    run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
     Ok(())
 }
 
@@ -2013,7 +2028,8 @@ pub async fn export_gerber(
 }
 
 /// [`export_gerber`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
-/// only for a board that is a private copy.
+/// only for a board that is a private copy, since it changes what a timeout
+/// error says about the user's project.
 pub(crate) async fn export_gerber_with(
     cli: &str,
     pcb: &Path,
@@ -2024,7 +2040,7 @@ pub(crate) async fn export_gerber_with(
     let staging = export_staging_dir(output_dir)?;
     let layers_csv = layers.join(",");
     let args = gerber_args(cli_arg(staging.path())?, cli_arg(pcb)?, &layers_csv);
-    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
 
     let board_stem = pcb.file_stem().unwrap_or_default().to_string_lossy();
     let mut files = Vec::new();
@@ -2120,7 +2136,8 @@ pub async fn export_drill(cli: &str, pcb: &Path, output_dir: &Path) -> Result<Ve
 }
 
 /// [`export_drill`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
-/// only for a board that is a private copy.
+/// only for a board that is a private copy, since it changes what a timeout
+/// error says about the user's project.
 pub(crate) async fn export_drill_with(
     cli: &str,
     pcb: &Path,
@@ -2130,7 +2147,7 @@ pub(crate) async fn export_drill_with(
     let staging = export_staging_dir(output_dir)?;
     let dir_arg = drill_output_dir_arg(cli_arg(staging.path())?);
     let args = drill_args(&dir_arg, cli_arg(pcb)?);
-    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
     let files = drill_files_in(staging.path()).await;
     if files.is_empty() {
         anyhow::bail!(
@@ -2322,7 +2339,7 @@ pub async fn export_position_file(
 /// Export a position file while asking KiCad to omit DNP footprints. Kept
 /// crate-private because this policy is currently specific to matched vendor
 /// assembly packages, whose board is always a private copy (the JLCPCB
-/// snapshot), so kicad-cli is killed if it runs past its time limit.
+/// snapshot).
 pub(crate) async fn export_position_file_excluding_dnp_on_private_copy(
     cli: &str,
     pcb: &Path,
@@ -2369,7 +2386,7 @@ async fn export_position_file_with_options(
         side,
         exclude_dnp,
     );
-    run_cli_owned(cli, &args, run.limit(), run.kill_on_timeout).await?;
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
     publish_verified_file(&staged, output, "position file").await?;
     Ok(())
 }
@@ -2463,7 +2480,7 @@ pub(crate) async fn upgrade_legacy_footprint(
 /// (`PCBNEW_JOBS_HANDLER::JobUpgrade`).
 pub(crate) async fn resave_board(cli: &str, board: &Path) -> Result<()> {
     let board = cli_arg(board)?;
-    // The callers pass a private copy, so kicad-cli may be killed on timeout;
+    // The callers pass a private copy. kicad-cli is killed on timeout;
     // otherwise it keeps the copy open, and on Windows its temporary folder
     // cannot be removed. 120 s: the 85 MB jetson-agx-thor-baseboard demo
     // re-saves in 6.2 s and 6.9 s in two runs (KiCad 10.0.7, measured 2026-11-01).

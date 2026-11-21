@@ -240,11 +240,12 @@ async fn handle_export_manufacturing_package(
     // A board kicad-cli could not export within its limit is not exported
     // again: each later export would wait its own full limit for the same
     // board. The package is then reported incomplete.
-    let mut board_timed_out = false;
-    let skipped = |export: &str| {
+    // The board export that ran past its limit, if one did.
+    let mut timed_out_export: Option<&str> = None;
+    let skipped = |export: &str, timed_out: &str| {
         format!(
-            "{export} skipped: the Gerber export of this board did not finish within kicad-cli's \
-             time limit, so it was not started on the same board"
+            "{export} skipped: the {timed_out} export of this board did not finish within \
+             kicad-cli's time limit, so it was not started on the same board"
         )
     };
     let gerbers = cli::export_gerber_with(
@@ -269,7 +270,9 @@ async fn handle_export_manufacturing_package(
         Err(e) => {
             error!(error = %e, "[BETA] Gerber export failed");
             warnings.push(format!("Gerber export failed: {}", e));
-            board_timed_out = e.downcast_ref::<cli::CliTimedOut>().is_some();
+            if e.downcast_ref::<cli::CliTimedOut>().is_some() {
+                timed_out_export = Some("Gerber");
+            }
         }
     }
 
@@ -279,8 +282,8 @@ async fn handle_export_manufacturing_package(
     //    made KiCad create a directory named drill.drl, so the package
     //    advertised a "drill" file that was really an empty-looking folder and
     //    the real Excellon output never appeared in the file list at all.
-    let drills = if board_timed_out {
-        Err(anyhow::anyhow!(skipped("Drill export")))
+    let drills = if let Some(timed_out) = timed_out_export {
+        Err(anyhow::anyhow!(skipped("Drill export", timed_out)))
     } else {
         cli::export_drill_with(cli_path, &export_board, &gerber_dir, board_run).await
     };
@@ -295,11 +298,13 @@ async fn handle_export_manufacturing_package(
                 }));
             }
         }
-        Err(e) if board_timed_out => warnings.push(e.to_string()),
+        Err(e) if timed_out_export.is_some() => warnings.push(e.to_string()),
         Err(e) => {
             error!(error = %e, "[BETA] Drill export failed");
             warnings.push(format!("Drill export failed: {e}"));
-            board_timed_out = e.downcast_ref::<cli::CliTimedOut>().is_some();
+            if e.downcast_ref::<cli::CliTimedOut>().is_some() {
+                timed_out_export = Some("drill");
+            }
         }
     }
 
@@ -317,8 +322,8 @@ async fn handle_export_manufacturing_package(
         } else {
             output_dir.join("positions.csv")
         };
-        let position_result = if board_timed_out {
-            Err(anyhow::anyhow!(skipped("Position file export")))
+        let position_result = if let Some(timed_out) = timed_out_export {
+            Err(anyhow::anyhow!(skipped("Position file export", timed_out)))
         } else if is_jlcpcb {
             export_jlcpcb_cpl(
                 cli_path,
@@ -365,7 +370,7 @@ async fn handle_export_manufacturing_package(
                 }
                 files_generated.push(generated);
             }
-            Err(e) if board_timed_out => warnings.push(e.to_string()),
+            Err(e) if timed_out_export.is_some() => warnings.push(e.to_string()),
             Err(e) => {
                 error!(error = %e, "[BETA] Position file export failed");
                 warnings.push(format!("Position file export failed: {e:#}"));
@@ -505,6 +510,13 @@ async fn handle_export_manufacturing_package(
         } else {
             upload
         }
+    } else if let Some(timed_out) = timed_out_export {
+        format!(
+            "Do not upload this package. The {timed_out} export did not finish within \
+             kicad-cli's time limit and was stopped, so exporting again will probably time \
+             out again. Run the same export with kicad-cli outside Copperpour, or open the \
+             board in KiCad, to find what makes it hang."
+        )
     } else {
         "Do not upload this package. Resolve every warning and export again.".to_string()
     };
@@ -555,10 +567,10 @@ fn midpoint_failure(error: copperpour_ipc::IpcFailure) -> CallToolResult {
     }
 }
 
-/// How kicad-cli runs on the board the package exports. On the JLCPCB
-/// snapshot, a private copy, it is killed past its limit; on the user's board
-/// it is left running, because a killed kicad-cli leaves the project's lock
-/// file behind.
+/// How kicad-cli runs on the board the package exports: on the JLCPCB
+/// snapshot, a private copy, or on the user's board. Either way it is killed
+/// past its limit; on the user's board the timeout error also says what the
+/// kill can leave in the project.
 fn board_export_run(on_snapshot: bool) -> cli::CliRun {
     if on_snapshot {
         cli::CliRun::ON_PRIVATE_COPY
@@ -567,9 +579,8 @@ fn board_export_run(on_snapshot: bool) -> cli::CliRun {
     }
 }
 
-/// `board` must be a private copy (the JLCPCB snapshot): kicad-cli is killed
-/// if it runs past its time limit, which on a user's project would leave the
-/// project's lock file behind.
+/// `board` must be a private copy (the JLCPCB snapshot), as the timeout error
+/// of its position export says nothing about the user's project.
 pub(super) async fn export_jlcpcb_cpl(
     cli_path: &str,
     board: &Path,
@@ -1731,8 +1742,9 @@ mod package_export_option_tests {
     }
 
     #[test]
-    fn only_the_snapshot_board_is_exported_with_the_killing_run() {
-        // Killing on the user's board would leave its project locked.
+    fn only_the_snapshot_board_is_exported_as_a_private_copy() {
+        // On the user's board the timeout error must name the lock file a
+        // kill can leave there; on the snapshot it must not.
         assert_eq!(board_export_run(false), cli::CliRun::ON_PROJECT);
         assert_eq!(board_export_run(true), cli::CliRun::ON_PRIVATE_COPY);
     }
@@ -1853,10 +1865,89 @@ mod package_export_option_tests {
         // Only the Gerber export started kicad-cli.
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "gerbers\n");
         let warnings = body["warnings"].to_string();
-        assert!(warnings.contains("Drill export skipped"), "{warnings}");
+        assert!(
+            warnings.contains("Drill export skipped: the Gerber export"),
+            "{warnings}"
+        );
+        assert!(
+            body["next_steps"]
+                .as_str()
+                .unwrap()
+                .contains("will probably time out again"),
+            "{body}"
+        );
         assert!(
             warnings.contains("Position file export skipped"),
             "{warnings}"
+        );
+    }
+
+    /// The skip names the export that timed out: here the Gerber export
+    /// fails at once and the drill export hangs, so the position file is
+    /// skipped because of the drill export, not the Gerber one. Skipping would
+    /// be wrong if a later export could succeed where this one stalled; on a
+    /// stalled kicad-cli that is unlikely (the 85 MB jetson demo exports its
+    /// Gerbers in about 8 s against a 600 s limit), and the package is
+    /// reported incomplete either way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_skip_names_the_export_that_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("live_ipc.kicad_pcb");
+        std::fs::write(
+            &board,
+            include_str!("../../../copperpour-ipc/tests/fixtures/live_ipc.kicad_pcb"),
+        )
+        .unwrap();
+        let calls = dir.path().join("calls");
+        let cli = crate::tools::cli::test_support::write_script(
+            dir.path(),
+            "slow-drill-kicad-cli",
+            &format!(
+                "#!/bin/sh\ncase \"$3\" in gerbers) exit 1;; esac\necho \"$3\" >> \"{}\"\nexec sleep 3\n",
+                calls.display()
+            ),
+            "",
+        );
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: cli.display().to_string(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let result = crate::tools::cli::test_support::with_cli_limit(
+            std::time::Duration::from_millis(500),
+            handle_export_manufacturing_package(
+                &json!({
+                    "board": board.display().to_string(),
+                    "output_dir": dir.path().join("package").display().to_string(),
+                    "fab_house": "pcbway",
+                    "include_assembly": true
+                }),
+                &ctx,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = result_json(&result);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "drill\n");
+        let warnings = body["warnings"].to_string();
+        assert!(
+            warnings.contains("Position file export skipped: the drill export"),
+            "{warnings}"
+        );
+        assert!(
+            body["next_steps"]
+                .as_str()
+                .unwrap()
+                .contains("The drill export"),
+            "{body}"
         );
     }
 

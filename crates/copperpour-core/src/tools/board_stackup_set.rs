@@ -2077,6 +2077,7 @@ mod tests {
         let timed_out = anyhow::Error::new(crate::tools::cli::CliTimedOut {
             limit: std::time::Duration::from_secs(120),
             process: crate::tools::cli::TimedOutProcess::Stopped,
+            on_project: false,
         });
         let message = round_trip_failure(&timed_out);
         assert!(message.contains("within 120 s"), "{message}");

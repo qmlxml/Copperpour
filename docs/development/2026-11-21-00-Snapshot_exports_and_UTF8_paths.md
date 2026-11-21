@@ -153,3 +153,103 @@ The reviewer found nothing in these areas:
 - `cli_arg` on Windows paths with unpaired surrogates;
 - paths beginning with `-`, which kicad-cli 10.0.7 refuses as before;
 - the package's report of a partial export, which is marked incomplete with "Do not upload".
+
+## Review 3 (intent and liveness) and fix pass 3
+
+The reviewer measured on kicad-cli 10.0.7, with `HOME` pointed at a scratch folder:
+- **M1, the lock file.** kicad-cli holds `~<project>.kicad_pro.lck` for the whole run. The file
+  holds only the user and host name, with no process id.
+- **M2, a later kicad-cli.** A later kicad-cli ignores a stale lock, and does not remove it. When
+  KiCad has the project open, the lock is KiCad's, and kicad-cli creates none.
+- **M3 and M4, KiCad.** KiCad opens a project with a stale lock without asking. With another KiCad
+  instance running, it asks once: "already open by … Open Anyway / Cancel".
+- **M5 and M6, closed pipes.** A kicad-cli whose output pipes are closed dies of SIGPIPE at its next
+  line of output. This was measured through the server's own pattern for calls on the user's files
+  (`timeout(child.wait_with_output())`): the jetson Gerber export died after writing 1 of 38 files,
+  and left the lock.
+
+### The kill rule, decided
+
+**Finding F1 (high).** On the user's files, the error said kicad-cli was "left running, because
+stopping it would leave the project's lock file behind". For any kicad-cli still printing progress
+this was false. Dropping the call closed its pipes, so it died at its next line: at a moment nobody
+chose, leaving the lock and a partial output.
+
+**Finding F2 (high).** The rule's premise does not hold:
+- a stale lock costs at most one "Open Anyway" dialog (M3 and M4);
+- a kicad-cli that never exits holds the same lock without a limit, and nothing reports it.
+
+That is a state whose only exit is a person who finds and kills the process (Rule B).
+
+Three options were weighed:
+- (a) keep the rule and make it true, by reading the pipes in a background task;
+- (b) kill on the project too, and remove the lock if it did not exist before the run;
+- (c) kill on the project too, and leave the lock in place.
+
+The first recommendation was (b). The second opinion, asked independently, recommended (c), for three
+reasons:
+- (b) deletes a file in the user's project that the tool did not write, against the reliability
+  contract's rule to preserve unrelated content;
+- (b) has a race: KiCad opening the project during the run writes a lock with the same contents,
+  which the check cannot tell apart from kicad-cli's;
+- the gain of (b) is removing one dialog.
+
+That argument was accepted, so the two opinions now agree on (c). A measurement settled the one
+refinement the second opinion left open: SIGTERM makes kicad-cli exit at once, but it still leaves
+its lock, and SIGINT is ignored. So SIGTERM before SIGKILL would gain nothing.
+
+Fixed (`run_cli_owned`):
+- **Every kicad-cli is killed.** Past its limit, it is killed with its process group on Unix, and
+  waited for, whether it works on a private copy or on the user's files. A cancelled call kills it
+  too.
+- **`LeftRunning` is gone.** On the user's files, the error says that files kicad-cli was writing
+  may be incomplete. It also says that its lock file may remain, what that does, and when it can be
+  deleted. The lock is not removed.
+- **`CliRun` and the `_on_private_copy` functions stay.** They now choose only what the error says
+  about the user's project.
+
+Tests:
+- `a_timed_out_kicad_cli_on_a_live_project_is_killed_and_reported` replaces the test that asserted
+  the opposite;
+- `a_kicad_cli_still_writing_output_is_stopped_and_reported` covers a fake that keeps printing, the
+  case F1 found;
+- `exports_on_the_project_leave_a_timed_out_kicad_cli_running`, which pinned the old rule (finding
+  F10, Rule A), is removed.
+
+With the kill disabled, both new tests failed.
+
+### Other findings
+
+- **F3. The backlog item "A kicad-cli that never exits on a live project runs on with nothing
+  reporting it" is closed** by this decision, with the measurements written into it.
+- **F4. The skip warning always said "the Gerber export" timed out, even when the drill export
+  had.**
+  - Fixed: it names the export that timed out.
+  - Test: `the_skip_names_the_export_that_timed_out`, in which the Gerber export fails at once and
+    the drill export hangs.
+- **F5. `next_steps` said "Resolve every warning and export again", which leads into the same
+  timeout.** Fixed: after a timeout it names the export, says a retry will probably time out again,
+  and suggests running the export outside Copperpour or opening the board in KiCad.
+- **F6. The BOM still runs after a board export times out.** This is kept, since it reads the
+  schematic, not the board. Review 2's entry above said that skipping "avoids starting further
+  kicad-cli processes beside the one left running". Since this decision, no kicad-cli is left
+  running.
+- **F7. One manufacturing call can still occupy a stdio server for up to about 40 minutes**, if
+  every export finishes just under its limit, with no progress reported. After a timeout this is
+  now about 20 minutes. Not changed; it is covered by the backlog item "The stdio transport does not
+  read stdin during a call".
+- **F8. A separate process group stops a terminal's Ctrl-C reaching kicad-cli.** Added to the
+  backlog entry on what a kill can leave.
+- **F9. No migration note covered the changes callers can see.** Added:
+  `docs/api-migrations/kicad-cli-timeouts-stop-the-process.md`. It covers:
+  - the new timeout text;
+  - the skipped exports and their warnings;
+  - the routing check;
+  - the DRC refusal.
+- **F11 (Rule A).**
+  - `only_the_snapshot_board_is_exported_as_a_private_copy` now says what the choice changes,
+    namely the error text.
+  - `the_skip_names_the_export_that_timed_out` says when skipping would be wrong: a stall from which
+    a later export would recover. That is unlikely, since the 85 MB jetson demo exports its Gerbers
+    in about 8 s against a 600 s limit.
+  - The compile-time check that only the private-copy run kills is gone with the rule.

@@ -3625,6 +3625,7 @@ mod specctra_drc_evidence_tests {
         let killed = anyhow::Error::new(crate::tools::cli::CliTimedOut {
             limit: std::time::Duration::from_secs(600),
             process: crate::tools::cli::TimedOutProcess::Stopped,
+            on_project: false,
         })
         .context("candidate DRC");
         assert!(is_timeout(&killed));
