@@ -6,7 +6,6 @@
 //! the `.kicad_pro`; KiCad needs no `sym-lib-table` to export a netlist.
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const SIM_LIBRARY_PROPERTY: &str = "(property \"Sim.Library\" \"";
@@ -30,97 +29,95 @@ pub(crate) struct Snapshot {
 
 /// Copy `root` and its sub-sheets into `into`, keeping their relative layout.
 /// Reads the project only; nothing is written beside it.
+///
+/// The sheets are found by [`crate::sheet_copy::sheet_hierarchy`], as the
+/// hierarchy netlist summary finds them, so both see the project's top-level
+/// sheets and text variables the way eeschema does. A simulation refuses what
+/// the summary only reports, because a run on part of a design gives a wrong
+/// answer rather than a smaller one: a sheet that is missing, unreadable,
+/// named in a way the walk cannot resolve, part of a cycle, or outside the
+/// project folder.
 pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
+    use crate::sheet_copy::{copy_hierarchy, sheet_hierarchy, written_absolute};
     let project_dir = root
         .canonicalize()
         .with_context(|| format!("cannot resolve schematic {}", root.display()))?
         .parent()
         .context("schematic has no parent folder")?
         .to_path_buf();
-    let root_name = root.file_name().context("schematic has no file name")?;
-    // The resolved folder is compared with the resolved sheets below; the
-    // copy's model paths use its ordinary spelling, `C:\…` rather than the
-    // `\\?\C:\…` that `canonicalize` returns on Windows, so kicad-cli and the
-    // deck check read the path a user would write.
+    // The copy's model paths use the folder's ordinary spelling, `C:\…`
+    // rather than the `\\?\C:\…` that `canonicalize` returns on Windows, so
+    // kicad-cli and the deck check read the path a user would write.
     let written_dir = PathBuf::from(copperpour_sexp::paths::display_path(&project_dir));
 
-    let mut locks_present = Vec::new();
-    for sheet in hierarchy_files(&project_dir.join(root_name))? {
-        let relative = sheet
-            .strip_prefix(&project_dir)
-            .map_err(|_| SheetOutsideProject {
-                sheet: sheet.clone(),
-                project_dir: project_dir.clone(),
-            })?
-            .to_path_buf();
-        let source = std::fs::read_to_string(&sheet)
-            .with_context(|| format!("cannot read sheet {}", sheet.display()))?;
-        let destination = into.join(&relative);
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
+    let hierarchy = sheet_hierarchy(root)?;
+    let list = |items: &[String]| items.join("; ");
+    if !hierarchy.missing.is_empty() {
+        let missing: Vec<String> = hierarchy
+            .missing
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        bail!("sheet files do not exist: {}", list(&missing));
+    }
+    if !hierarchy.unread.is_empty() {
+        bail!("sheet files cannot be read: {}", list(&hierarchy.unread));
+    }
+    if !hierarchy.unresolved.is_empty() {
+        bail!(
+            "sheet file names cannot be resolved: {}",
+            list(&hierarchy.unresolved)
+        );
+    }
+    if !hierarchy.cycles.is_empty() {
+        bail!(
+            "sheet hierarchy contains a cycle: {}",
+            list(&hierarchy.cycles)
+        );
+    }
+    // Compared as written, as the walk lists them: a project reached through
+    // a symbolic link is still its own folder.
+    let root_dir = written_absolute(root)?
+        .parent()
+        .context("schematic has no parent folder")?
+        .to_path_buf();
+    if let Some(sheet) = hierarchy
+        .copied
+        .iter()
+        .chain(&hierarchy.in_place)
+        .find(|sheet| !sheet.starts_with(&root_dir))
+    {
+        return Err(SheetOutsideProject {
+            sheet: sheet.clone(),
+            project_dir: root_dir,
         }
-        std::fs::write(&destination, absolute_sim_libraries(&source, &written_dir))
-            .with_context(|| format!("cannot copy sheet {}", sheet.display()))?;
-        if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(&sheet) {
+        .into());
+    }
+
+    let rewrite = |source: &str| absolute_sim_libraries(source, &written_dir);
+    let root_sheet = copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
+
+    let mut locks_present = Vec::new();
+    for sheet in hierarchy.copied.iter().chain(&hierarchy.in_place) {
+        if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
             if lock.exists() {
                 locks_present.push(lock);
             }
         }
     }
-
-    let project_file = project_dir.join(root_name).with_extension("kicad_pro");
-    if project_file.is_file() {
-        let name = project_file
-            .file_name()
-            .context("project file has no name")?;
-        std::fs::copy(&project_file, into.join(name))
-            .with_context(|| format!("cannot copy {}", project_file.display()))?;
-        let lock = project_dir.join(format!("~{}.lck", name.to_string_lossy()));
-        if lock.exists() {
+    let project_file = root_dir.join(root.file_name().context("schematic has no file name")?);
+    let project_file = project_file.with_extension("kicad_pro");
+    if let Some(name) = project_file.file_name() {
+        let lock = root_dir.join(format!("~{}.lck", name.to_string_lossy()));
+        if project_file.is_file() && lock.exists() {
             locks_present.push(lock);
         }
     }
 
     Ok(Snapshot {
-        root_sheet: into.join(root_name),
+        root_sheet,
         locks_present,
     })
-}
-
-fn hierarchy_files(root: &Path) -> Result<Vec<PathBuf>> {
-    fn visit(
-        path: &Path,
-        seen: &mut HashSet<PathBuf>,
-        active: &mut HashSet<PathBuf>,
-        files: &mut Vec<PathBuf>,
-    ) -> Result<()> {
-        let canonical = path
-            .canonicalize()
-            .with_context(|| format!("cannot resolve sheet {}", path.display()))?;
-        if active.contains(&canonical) {
-            bail!(
-                "sheet hierarchy contains a cycle at {}",
-                canonical.display()
-            );
-        }
-        if !seen.insert(canonical.clone()) {
-            return Ok(());
-        }
-        active.insert(canonical.clone());
-        let schematic = copperpour_schematic_editor::Schematic::load(&canonical)
-            .with_context(|| format!("cannot load sheet {}", canonical.display()))?;
-        files.push(canonical.clone());
-        let parent = canonical.parent().unwrap_or_else(|| Path::new("."));
-        for sheet in schematic.sheets.iter() {
-            visit(&parent.join(sheet.file()), seen, active, files)?;
-        }
-        active.remove(&canonical);
-        Ok(())
-    }
-
-    let mut files = Vec::new();
-    visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut files)?;
-    Ok(files)
 }
 
 /// Rewrite project-relative `Sim.Library` values to live absolute paths, so
@@ -387,6 +384,156 @@ mod tests {
         std::fs::write(project.path().join("same.kicad_sch"), sheet(&[])).unwrap();
         take_snapshot(&root, out.path()).unwrap();
         assert!(out.path().join("same.kicad_sch").is_file());
+    }
+
+    /// A project listing several top-level sheets: eeschema loads them all
+    /// when the root is one of them, so the snapshot copies them all. Before,
+    /// it copied only the root's sub-sheets beside a project file listing the
+    /// others, and kicad-cli listed the root's parts twice (130 components
+    /// instead of 68 on pic_programmer, measured on kicad-cli 10.0.7).
+    #[test]
+    fn every_top_level_sheet_the_project_lists_is_copied() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[])).unwrap();
+        std::fs::write(project.path().join("second.kicad_sch"), sheet(&[])).unwrap();
+        std::fs::write(
+            project.path().join("top.kicad_pro"),
+            r#"{"schematic":{"top_level_sheets":[{"filename":"top.kicad_sch"},{"filename":"second.kicad_sch"}]}}"#,
+        )
+        .unwrap();
+        take_snapshot(&root, out.path()).unwrap();
+        assert!(out.path().join("second.kicad_sch").is_file());
+    }
+
+    /// eeschema expands project text variables in a sheet's file name.
+    #[test]
+    fn a_sheet_file_name_with_a_text_variable_is_followed() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("sub")).unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("Child", "${D}/child.kicad_sch")])).unwrap();
+        std::fs::write(project.path().join("sub/child.kicad_sch"), sheet(&[])).unwrap();
+        std::fs::write(
+            project.path().join("top.kicad_pro"),
+            r#"{"text_variables":{"D":"sub"}}"#,
+        )
+        .unwrap();
+        take_snapshot(&root, out.path()).unwrap();
+        assert!(out.path().join("sub/child.kicad_sch").is_file());
+    }
+
+    /// A simulation of part of a design gives a wrong answer, so what the
+    /// netlist summary only reports, the snapshot refuses.
+    #[test]
+    fn an_unresolvable_or_unreadable_sheet_is_an_error() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, sheet(&[("Child", "${D")])).unwrap();
+        let error = take_snapshot(&root, out.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot be resolved"),
+            "{error:#}"
+        );
+        std::fs::write(&root, sheet(&[("Child", "child.kicad_sch")])).unwrap();
+        std::fs::write(project.path().join("child.kicad_sch"), b"(kicad_sch \xff").unwrap();
+        let error = take_snapshot(&root, out.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+    }
+
+    /// A sheet named by an absolute path outside the project is refused as
+    /// one reached by `../` is.
+    #[test]
+    fn an_absolute_sheet_outside_the_project_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("project")).unwrap();
+        let shared = base.path().join("shared.kicad_sch");
+        std::fs::write(&shared, sheet(&[])).unwrap();
+        let root = base.path().join("project/top.kicad_sch");
+        std::fs::write(&root, sheet(&[("Shared", &shared.to_string_lossy())])).unwrap();
+        let error = take_snapshot(&root, out.path()).unwrap_err();
+        assert!(
+            error.downcast_ref::<SheetOutsideProject>().is_some(),
+            "{error:#}"
+        );
+    }
+
+    /// pic_programmer with a second top-level sheet listed in its project:
+    /// the simulation's SPICE export of the snapshot has the parts kicad-cli
+    /// gives on the project itself, each once.
+    ///
+    ///     KICAD_DEMOS=... cargo test -p copperpour-core --lib snapshot_live -- --ignored
+    #[tokio::test]
+    #[ignore = "needs kicad-cli and KICAD_DEMOS"]
+    async fn snapshot_live_holds_every_top_level_sheet_once() {
+        let demos = PathBuf::from(std::env::var_os("KICAD_DEMOS").unwrap());
+        let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        for entry in std::fs::read_dir(demos.join("pic_programmer"))
+            .unwrap()
+            .flatten()
+        {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), project.join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::write(
+            project.join("second.kicad_sch"),
+            include_str!("../../tests/fixtures/power_rail.kicad_sch"),
+        )
+        .unwrap();
+        let pro = project.join("pic_programmer.kicad_pro");
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+        settings["schematic"]["top_level_sheets"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "filename": "second.kicad_sch",
+                "name": "second",
+                "uuid": "57ff400c-e6fe-442a-9fa2-ddb09b4b2c3e"
+            }));
+        std::fs::write(&pro, settings.to_string()).unwrap();
+        let root = project.join("pic_programmer.kicad_sch");
+
+        let count =
+            |netlist: &str| netlist.matches("(comp ").count() + netlist.matches("(comp\n").count();
+        let direct = tmp.path().join("direct");
+        std::fs::create_dir(&direct).unwrap();
+        let on_project = crate::tools::cli::export_simulation_netlists(
+            &cli,
+            &root,
+            &direct,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let snapshot = take_snapshot(&root, &copy).unwrap();
+        let exported = tmp.path().join("exported");
+        std::fs::create_dir(&exported).unwrap();
+        let on_copy = crate::tools::cli::export_simulation_netlists(
+            &cli,
+            &snapshot.root_sheet,
+            &exported,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(count(&on_project.kicad) > 0);
+        assert_eq!(count(&on_copy.kicad), count(&on_project.kicad));
+        assert!(
+            on_copy.kicad.contains("/second/"),
+            "the second sheet is in the copy"
+        );
+        assert!(!on_copy.spice.contains("U1#1"), "no part is listed twice");
     }
 
     /// The sequence that failed on Windows: a project resolved by

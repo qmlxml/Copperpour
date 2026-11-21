@@ -26,6 +26,8 @@
   - `sheet_files_disagree`: sheet files kicad-cli loaded that were not found to copy, or the
     reverse;
   - `project_file_unread`: the project file exists but is not readable JSON;
+  - `sheet_files_cycle`: sheets that name a sheet containing them; KiCad loads the repeated sheet
+    only once;
   - `not_the_project_root`: the file given is not the project's root schematic and was summarised
     as if it were.
 

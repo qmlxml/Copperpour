@@ -141,19 +141,17 @@ Each entry names where it was found, what is wrong, and the condition that close
   backslashes. Closing condition: tested, or the path passed another way.
 - **Between the include size check and the read a file could be swapped** past the 64 MiB inline
   limit. Closing condition: read with a bound instead of checking first.
-- **The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
-  differently from the netlist summary's walk** (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`). Measured on pic_programmer
-  with a second top-level sheet listed in the project file: the copy omits that sheet while copying
-  the project file that lists it. kicad-cli gave 130 components, with the root sheet's parts listed
-  twice, against 68 on a copy holding every sheet. The SPICE deck
-  then holds both `U1` and `U1#1`. By reading, it also:
-  - does not expand text variables in sheet file names;
-  - copies a file reached through a linked folder under its resolved path;
-  - refuses `../` sheets;
-  - fails on a missing sheet.
+- **~~The simulation's private copy (`simulation/snapshot.rs::take_snapshot`) resolves sheets
+  differently from the netlist summary's walk.~~ Fixed 2026-11-21**
+  (`docs/development/2026-11-21-01-Shared_sheet_walk.md`). Both now use one walk,
+  `sheet_copy::sheet_hierarchy`, which handles the project's top-level sheets, text variables and
+  paths as written. The simulation refuses what the summary only reports:
+  - missing, unreadable or unresolvable sheets;
+  - cycles;
+  - sheets outside the project folder.
 
-  Closing condition: one shared hierarchy walk, with the simulation's stricter refusals applied to
-  its result.
+  Measured with pic_programmer plus a second top-level sheet: 64 components on both the project
+  and the copy. With the top-level sheets switched off, the copy gave 125.
 
 ## Freerouting (plan step 5)
 

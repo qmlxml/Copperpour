@@ -14,6 +14,7 @@ pub mod outcome;
 pub mod progress;
 pub mod router;
 pub(crate) mod runtime_info;
+pub(crate) mod sheet_copy;
 pub mod simulation;
 pub(crate) mod specctra;
 pub(crate) mod specctra_ses;
