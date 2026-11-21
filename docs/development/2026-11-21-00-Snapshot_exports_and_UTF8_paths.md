@@ -85,3 +85,71 @@ Findings and fixes:
     - the netlist summary;
     - the simulation netlists;
     - the board re-save.
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer ran kicad-cli 10.0.7 with `HOME` pointed at a scratch folder.
+
+Measured:
+- **No child processes.** `pcb export gerbers`, `drill`, `pos` and `fp upgrade` start no child
+  processes (strace), so killing the one process ends a native install's export.
+- **Instance file.** A kill leaves `/tmp/org.kicad.kicad/instances/kicad-cli-10.0` behind. The next
+  kicad-cli ran normally and removed it.
+- **Two exports at once.** Two exports at once on two copies both succeeded.
+- **Stale lock file.** A drill export on a copy whose Gerber export had been killed succeeded,
+  despite the stale lock file.
+
+Findings and fixes:
+1. **The kill reached only the process the server started.** A configured `kicad_cli` that is a
+   wrapper script starting kicad-cli as a child, not replacing itself with it, left kicad-cli
+   running. That kicad-cli then wrote into the copy being removed, while the error said "was
+   stopped". This was measured with `sh` and `sleep`.
+   - Fixed on Unix: a killable kicad-cli starts in its own process group, and the whole group is
+     killed (`kill_and_wait`). `libc` is now a Unix dependency of `copperpour-core`; the workspace
+     already used it.
+   - Test: `a_kill_on_timeout_reaches_the_children_of_a_wrapper`. It failed with the process group
+     switched off.
+   - On Windows this would need a job object. It is recorded in `docs/BACKLOG.md`.
+2. **A failed kill, or a process that had not exited within the 5 s wait, still read "was
+   stopped".** Fixed: `CliTimedOut` now says what became of the process:
+   - `Stopped`;
+   - `KillUnconfirmed`, whose message says the process may still be running and its folder may be
+     left behind;
+   - `LeftRunning`, for calls on the user's own files.
+
+   The run that does not kill now returns `CliTimedOut` with `LeftRunning` too. Before, it returned
+   a text error with tokio's `Elapsed` behind it.
+3. **A cancelled call sends the kill but does not wait.** On Windows the temporary folders can then
+   be left behind. Recorded in `docs/BACKLOG.md`; not changed here.
+4. **When reading kicad-cli's output failed, the process was dropped without the wait.** Fixed: it
+   is killed and waited for, as on a timeout.
+5. **One timeout did not stop the later exports of the same board.** The drill and position exports
+   each waited their own 600 s; the worst case was about 40 minutes.
+   - Fixed: after a Gerber or drill export of the board runs past its limit, the later exports of
+     that board are skipped. Each skipped export gets a warning naming the reason, and the package
+     is reported incomplete.
+   - This applies to the user's board as well as the snapshot. On the user's board it also avoids
+     starting further kicad-cli processes beside the one left running.
+   - The BOM, which reads the schematic, still runs.
+   - Test: `exports_after_a_timed_out_board_export_are_skipped`. It counts the kicad-cli
+     invocations, and failed with the skip switched off.
+6. **A Gerber export makes one temporary file per layer in the system temporary folder, so a kill
+   can leave one.** Added to the backlog entry on files a kill leaves.
+7. **The kill tests used a 500 ms limit.** Under load the kill could arrive before the fake wrote
+   its pid. They now use 2 s.
+
+Found while fixing 2: the routing tool's check of a candidate board recognised a DRC timeout only by
+tokio's `Elapsed`. Its DRC runs on a private copy, whose timeout has been a `CliTimedOut` since the
+merge with Copperpour `main`. So a timed-out candidate DRC was reported as a failure that a re-check
+might fix, not as one that would time out again.
+- Fixed: `is_timeout` in `pcb_routing.rs` also recognises `CliTimedOut`.
+- Test: `a_timeout_is_recognised_through_the_error_chain`, extended. It failed without the fix.
+
+The reviewer found nothing in these areas:
+- the pipes after a kill;
+- zombie processes;
+- two manufacturing calls at once;
+- the test-only limit, which is compiled only into tests and is tied to one task;
+- `cli_arg` on Windows paths with unpaired surrogates;
+- paths beginning with `-`, which kicad-cli 10.0.7 refuses as before;
+- the package's report of a partial export, which is marked incomplete with "Do not upload".

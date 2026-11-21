@@ -2076,6 +2076,7 @@ mod tests {
     fn a_timed_out_check_is_not_reported_as_a_fault_in_the_stackup() {
         let timed_out = anyhow::Error::new(crate::tools::cli::CliTimedOut {
             limit: std::time::Duration::from_secs(120),
+            process: crate::tools::cli::TimedOutProcess::Stopped,
         });
         let message = round_trip_failure(&timed_out);
         assert!(message.contains("within 120 s"), "{message}");

@@ -451,21 +451,49 @@ const _: () =
 /// How long a killed kicad-cli is waited for before the call returns.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
-/// A kicad-cli that was killed because it did not finish within `limit`
-/// (only calls on a private copy kill; see [`run_cli_owned`]). A caller can
-/// tell it from a kicad-cli that ran and failed with `downcast_ref`.
+/// A kicad-cli that did not finish within `limit`. A caller can tell it from
+/// a kicad-cli that ran and failed with `downcast_ref`.
 #[derive(Debug)]
 pub(crate) struct CliTimedOut {
     pub limit: Duration,
+    pub process: TimedOutProcess,
+}
+
+/// What became of a kicad-cli that ran past its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimedOutProcess {
+    /// Killed and seen to exit (calls on a private copy; see [`run_cli_owned`]).
+    Stopped,
+    /// Sent a kill signal, but not seen to exit within [`KILL_WAIT`].
+    KillUnconfirmed,
+    /// Left running, because it works on the user's own files and a killed
+    /// kicad-cli leaves the project's lock file behind.
+    LeftRunning,
 }
 
 impl std::fmt::Display for CliTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "kicad-cli did not finish within {} s and was stopped",
-            self.limit.as_secs_f64()
-        )
+        let limit = self.limit.as_secs_f64();
+        match self.process {
+            TimedOutProcess::Stopped => {
+                write!(
+                    f,
+                    "kicad-cli did not finish within {limit} s and was stopped"
+                )
+            }
+            TimedOutProcess::KillUnconfirmed => write!(
+                f,
+                "kicad-cli did not finish within {limit} s; it was sent a kill signal but had \
+                 not exited {} s later, so it may still be running and its temporary folder \
+                 may be left behind",
+                KILL_WAIT.as_secs()
+            ),
+            TimedOutProcess::LeftRunning => write!(
+                f,
+                "kicad-cli did not finish within {limit} s; it was left running, because \
+                 stopping it would leave the project's lock file behind"
+            ),
+        }
     }
 }
 
@@ -493,6 +521,14 @@ async fn run_cli_owned(
         // (step 4): step 2b had set this for every call; a killed kicad-cli on
         // a live project leaves its lock behind, so the contributor's rule wins.
         .kill_on_drop(kill_on_timeout);
+    // A killed process's own children are not killed with it: a configured
+    // `kicad_cli` that is a wrapper script starting kicad-cli as a child would
+    // leave kicad-cli writing into a folder the caller then removes. In its
+    // own process group, the whole group is killed on timeout.
+    #[cfg(unix)]
+    if kill_on_timeout {
+        cmd.process_group(0);
+    }
 
     #[cfg(test)]
     let mut child = test_support::spawn_cli(&mut cmd)
@@ -527,17 +563,37 @@ async fn run_cli_owned(
         })
         .await;
         match finished {
-            Ok(output) => output.with_context(|| "kicad-cli process failed")?,
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                // Reading its output failed: end it before the caller removes
+                // the copy, as on a timeout.
+                kill_and_wait(&mut child).await;
+                return Err(error).context("kicad-cli process failed");
+            }
             Err(_) => {
-                let _ = timeout(KILL_WAIT, child.kill()).await;
-                return Err(CliTimedOut { limit: timeout_dur }.into());
+                let process = if kill_and_wait(&mut child).await {
+                    TimedOutProcess::Stopped
+                } else {
+                    TimedOutProcess::KillUnconfirmed
+                };
+                return Err(CliTimedOut {
+                    limit: timeout_dur,
+                    process,
+                }
+                .into());
             }
         }
     } else {
-        timeout(timeout_dur, child.wait_with_output())
-            .await
-            .with_context(|| format!("kicad-cli timed out after {:?}", timeout_dur))?
-            .with_context(|| "kicad-cli process failed")?
+        match timeout(timeout_dur, child.wait_with_output()).await {
+            Ok(output) => output.with_context(|| "kicad-cli process failed")?,
+            Err(_) => {
+                return Err(CliTimedOut {
+                    limit: timeout_dur,
+                    process: TimedOutProcess::LeftRunning,
+                }
+                .into())
+            }
+        }
     };
 
     if !output.stderr.is_empty() {
@@ -563,6 +619,20 @@ async fn run_cli_owned(
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+/// Kill `child` (on Unix, its whole process group; see [`run_cli_owned`]) and
+/// wait up to [`KILL_WAIT`] for it to exit. Returns whether it exited.
+async fn kill_and_wait(child: &mut tokio::process::Child) -> bool {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: `kill` has no memory effects; a negative pid names the
+        // process group the child leads (`process_group(0)` at spawn).
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    matches!(timeout(KILL_WAIT, child.kill()).await, Ok(Ok(())))
 }
 
 /// An export command returning success is necessary but not sufficient: KiCad
@@ -889,7 +959,8 @@ pub(crate) mod test_support {
         };
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
-        let limit = Duration::from_millis(500);
+        // Long enough that the fake has written its pid on a loaded machine.
+        let limit = Duration::from_secs(2);
         let run = CliRun::ON_PRIVATE_COPY;
         let result = with_cli_limit(
             limit,
@@ -914,6 +985,53 @@ pub(crate) mod test_support {
         check("positions", result);
     }
 
+    /// A configured `kicad_cli` that is a wrapper script starting kicad-cli as
+    /// a child, not replacing itself with it: the kill reaches the child too,
+    /// so no kicad-cli keeps writing into the copy the caller then removes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_kill_on_timeout_reaches_the_children_of_a_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "wrapper-kicad-cli",
+            &format!(
+                "#!/bin/sh
+sleep 30 &
+echo $! > \"{}\"
+wait
+",
+                pid_file.display()
+            ),
+            "",
+        );
+        let result = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(2), true).await;
+        let Err(error) = result else {
+            panic!("the wrapper waits past the limit");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped, "{error:#}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // Reaped by init once killed; give it a moment.
+        let gone = || {
+            !Path::new(&format!("/proc/{}", pid.trim())).exists()
+                || std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                    .is_ok_and(|stat| stat.split_whitespace().nth(2) == Some("Z"))
+        };
+        for _ in 0..50 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone(),
+            "the wrapper's child (pid {}) still runs",
+            pid.trim()
+        );
+    }
+
     /// The same export on the user's own board leaves a timed-out kicad-cli
     /// running. Not killing is right there: a killed kicad-cli leaves the
     /// project's lock file behind, and the project stays locked. It would be
@@ -931,7 +1049,7 @@ pub(crate) mod test_support {
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let result = with_cli_limit(
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             export_gerber_with(&cli, &board, &out, &["F.Cu"], CliRun::ON_PROJECT),
         )
         .await;

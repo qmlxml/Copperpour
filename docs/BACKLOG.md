@@ -58,9 +58,20 @@ Each entry names where it was found, what is wrong, and the condition that close
   writes `~/.config/kicad/10.0/kicad_common.json` through `kicad_common.json.kicad-save-<pid>-0`
   and then renames it (seen with strace). A kill between the two leaves the temporary file; the
   settings file itself is not damaged. Two such files from 12 and 15 November were found in that
-  folder, with their origin unknown. This applies to every call that kills. Closing condition: the
-  killing runner removes `kicad-save-<pid>-*` files of the process it killed, or a recorded decision
+  folder, with their origin unknown. This applies to every call that kills. A Gerber export also
+  creates and deletes one temporary file per layer in the system temporary folder (read from
+  strace, review 2 of the same log), so a kill during a layer can leave that file too. Closing
+  condition: the killing runner removes the files of the process it killed, or a recorded decision
   to leave them.
+- **A cancelled MCP call sends a kill to kicad-cli on a private copy but does not wait for it**
+  (review 2 of `docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md`). The HTTP
+  transport drops the call when the client disconnects. `kill_on_drop` then sends the kill, and the
+  temporary folders are removed at once. On Linux this does no harm. On Windows the process may not
+  have ended yet, so the folders, including a `.konnect-export-*` folder in the user's output
+  folder, can be left behind with nothing reported. A cancelled call on the user's own files leaves
+  kicad-cli running with no limit, as before. The kill also reaches only the started process on
+  Windows: a wrapper's children would need a job object. Closing condition: the drop path waits as
+  the timeout path does, and Windows kills the job.
 - **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
   (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
   10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli

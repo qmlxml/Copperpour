@@ -482,6 +482,7 @@ dependencies = [
  "ctor",
  "dirs",
  "jsonschema",
+ "libc",
  "nng",
  "prost",
  "prost-types",

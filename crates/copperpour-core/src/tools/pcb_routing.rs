@@ -971,7 +971,7 @@ struct ApplyEvidence {
 }
 
 /// Why the candidate's DRC did not run. `timed_out` is read from the error
-/// chain (tokio's `Elapsed`), not from its text, so the warning can say that
+/// chain (`cli::CliTimedOut`, or tokio's `Elapsed`), not from its text, so the warning can say that
 /// a re-check will time out again.
 #[derive(Debug)]
 struct DrcNotRun {
@@ -1160,11 +1160,12 @@ async fn candidate_drc(
     ))
 }
 
-/// Whether an error was caused by a tokio timeout anywhere in its chain.
+/// Whether an error was caused by a timeout anywhere in its chain: a
+/// kicad-cli past its limit (`cli::CliTimedOut`), or a tokio timeout.
 fn is_timeout(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+    error.chain().any(|cause| {
+        cause.is::<super::cli::CliTimedOut>() || cause.is::<tokio::time::error::Elapsed>()
+    })
 }
 
 /// The top-level warning for an import whose DRC did not run, naming the
@@ -3619,6 +3620,14 @@ mod specctra_drc_evidence_tests {
         let error = anyhow::Error::from(elapsed).context("kicad-cli timed out after 600s");
         assert!(is_timeout(&error));
         assert!(!is_timeout(&anyhow::anyhow!("kicad-cli exited with 7")));
+        // The candidate's DRC runs on a private copy, whose timeout is a
+        // `CliTimedOut` with no tokio `Elapsed` behind it.
+        let killed = anyhow::Error::new(crate::tools::cli::CliTimedOut {
+            limit: std::time::Duration::from_secs(600),
+            process: crate::tools::cli::TimedOutProcess::Stopped,
+        })
+        .context("candidate DRC");
+        assert!(is_timeout(&killed));
     }
 
     #[test]

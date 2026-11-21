@@ -34,6 +34,10 @@ usvg.workspace = true
 zip.workspace = true
 tempfile = "3"
 
+# Killing a timed-out kicad-cli's whole process group (tools/cli.rs).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
 

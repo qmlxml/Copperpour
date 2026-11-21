@@ -237,6 +237,16 @@ async fn handle_export_manufacturing_package(
     tokio::fs::create_dir_all(&gerber_dir).await?;
     let gerber_layer_refs = gerber_layers.iter().map(String::as_str).collect::<Vec<_>>();
     let board_run = board_export_run(snapshot.is_some());
+    // A board kicad-cli could not export within its limit is not exported
+    // again: each later export would wait its own full limit for the same
+    // board. The package is then reported incomplete.
+    let mut board_timed_out = false;
+    let skipped = |export: &str| {
+        format!(
+            "{export} skipped: the Gerber export of this board did not finish within kicad-cli's \
+             time limit, so it was not started on the same board"
+        )
+    };
     let gerbers = cli::export_gerber_with(
         cli_path,
         &export_board,
@@ -259,6 +269,7 @@ async fn handle_export_manufacturing_package(
         Err(e) => {
             error!(error = %e, "[BETA] Gerber export failed");
             warnings.push(format!("Gerber export failed: {}", e));
+            board_timed_out = e.downcast_ref::<cli::CliTimedOut>().is_some();
         }
     }
 
@@ -268,7 +279,11 @@ async fn handle_export_manufacturing_package(
     //    made KiCad create a directory named drill.drl, so the package
     //    advertised a "drill" file that was really an empty-looking folder and
     //    the real Excellon output never appeared in the file list at all.
-    let drills = cli::export_drill_with(cli_path, &export_board, &gerber_dir, board_run).await;
+    let drills = if board_timed_out {
+        Err(anyhow::anyhow!(skipped("Drill export")))
+    } else {
+        cli::export_drill_with(cli_path, &export_board, &gerber_dir, board_run).await
+    };
     match drills {
         Ok(drill_files) => {
             info!(files = drill_files.len(), "[BETA] Drill export succeeded");
@@ -280,9 +295,11 @@ async fn handle_export_manufacturing_package(
                 }));
             }
         }
+        Err(e) if board_timed_out => warnings.push(e.to_string()),
         Err(e) => {
             error!(error = %e, "[BETA] Drill export failed");
             warnings.push(format!("Drill export failed: {e}"));
+            board_timed_out = e.downcast_ref::<cli::CliTimedOut>().is_some();
         }
     }
 
@@ -300,7 +317,9 @@ async fn handle_export_manufacturing_package(
         } else {
             output_dir.join("positions.csv")
         };
-        let position_result = if is_jlcpcb {
+        let position_result = if board_timed_out {
+            Err(anyhow::anyhow!(skipped("Position file export")))
+        } else if is_jlcpcb {
             export_jlcpcb_cpl(
                 cli_path,
                 &export_board,
@@ -346,6 +365,7 @@ async fn handle_export_manufacturing_package(
                 }
                 files_generated.push(generated);
             }
+            Err(e) if board_timed_out => warnings.push(e.to_string()),
             Err(e) => {
                 error!(error = %e, "[BETA] Position file export failed");
                 warnings.push(format!("Position file export failed: {e:#}"));
@@ -1776,6 +1796,68 @@ mod package_export_option_tests {
             .as_str()
             .unwrap()
             .starts_with("Do not upload"));
+    }
+
+    /// After the Gerber export runs past kicad-cli's limit, the later
+    /// exports of the same board are skipped with a warning instead of each
+    /// waiting the full limit again; the package is reported incomplete.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exports_after_a_timed_out_board_export_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("live_ipc.kicad_pcb");
+        std::fs::write(
+            &board,
+            include_str!("../../../copperpour-ipc/tests/fixtures/live_ipc.kicad_pcb"),
+        )
+        .unwrap();
+        let calls = dir.path().join("calls");
+        let cli = crate::tools::cli::test_support::write_script(
+            dir.path(),
+            "slow-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho \"$3\" >> \"{}\"\nexec sleep 3\n",
+                calls.display()
+            ),
+            "",
+        );
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: cli.display().to_string(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let result = crate::tools::cli::test_support::with_cli_limit(
+            std::time::Duration::from_millis(500),
+            handle_export_manufacturing_package(
+                &json!({
+                    "board": board.display().to_string(),
+                    "output_dir": dir.path().join("package").display().to_string(),
+                    "fab_house": "pcbway",
+                    "include_assembly": true
+                }),
+                &ctx,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error);
+        let body = result_json(&result);
+        assert_eq!(body["complete"], false);
+        // Only the Gerber export started kicad-cli.
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "gerbers\n");
+        let warnings = body["warnings"].to_string();
+        assert!(warnings.contains("Drill export skipped"), "{warnings}");
+        assert!(
+            warnings.contains("Position file export skipped"),
+            "{warnings}"
+        );
     }
 
     #[tokio::test]
