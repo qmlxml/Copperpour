@@ -253,3 +253,39 @@ With the kill disabled, both new tests failed.
     a later export would recover. That is unlikely, since the 85 MB jetson demo exports its Gerbers
     in about 8 s against a 600 s limit.
   - The compile-time check that only the private-copy run kills is gone with the rule.
+
+## As shipped, against the backlog items
+
+Planned:
+- the manufacturing exports on the staged snapshot use the private-copy runner;
+- `run_drc` gives an error instead of a panic on a path that is not UTF-8.
+
+Shipped:
+- **Every kicad-cli call that runs past its limit is killed and waited for**, with its process group
+  on Unix. This covers the snapshot exports, and, after review 3, calls on the user's own files too.
+  The `CliTimedOut` error says whether the process was seen to exit. On the user's files it also says
+  that outputs may be incomplete and that the project's lock file may remain. This closes the further
+  backlog item "A kicad-cli that never exits on a live project runs on with nothing reporting it".
+- **The manufacturing package stops after a board export times out.** Later exports of the same
+  board are skipped, with warnings naming the export that timed out and a `next_steps` that does not
+  suggest a plain retry.
+- **Path arguments.** Every path argument in `cli.rs` goes through `cli_arg`, which returns an error
+  naming a path that is not UTF-8. `drc::run` refuses such a board before any live save.
+- **Routing check.** The candidate check of the routing tools recognises a kicad-cli timeout on its
+  private-copy DRC. It had missed that since the merge with Copperpour `main`.
+- **Migration note:** `docs/api-migrations/kicad-cli-timeouts-stop-the-process.md`.
+
+Not shipped, recorded in `docs/BACKLOG.md`:
+- files a kill can leave: a temporary settings file, a per-layer temporary file, and kicad-cli
+  running on after a Ctrl-C that kills the server;
+- a cancelled call not waiting for the kill, and the kill of a wrapper's child processes on Windows.
+
+Commits:
+- `2a128737`: implementation;
+- `243d2b9a` and `c9ffa91b`: review 1;
+- `92dd37b7`: review 2;
+- `0ee2843b`: review 3.
+
+Gate (`logs/gate-snapshot-exports-utf8.summary`): 3,839 passed, 0 failed, 118 ignored,
+`home-untouched` PASS. The ignored live test `legacy_footprint_is_upgraded_by_kicad_cli` passes on
+kicad-cli 10.0.7.
