@@ -82,28 +82,13 @@ Each entry names where it was found, what is wrong, and the condition that close
   including a `.konnect-export-*` folder in the user's output folder. On Windows the kill also
   reaches only the started process, so a wrapper's children would need a job object. Closing
   condition: the drop path waits as the timeout path does, and Windows kills the job.
-- **Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl` there**
-  (review 3 of `docs/development/2026-11-03-00-Netlist_summary_on_a_copy.md`, measured on kicad-cli
-  10.0.7 for `sch erc`, `sch export svg`, `sch export bom`, `sch export pdf` and `pcb drc`). kicad-cli
-  also rewrites an existing `.kicad_prl` holding a value it does not accept.
-  - MCP tools that do it: `run_erc`; the schematic render and baseline tools; `export_schematic_pdf`
-    and `export_pdf` (the PCB PDF); `generate_netlist`; `update_pcb_from_schematic`; the BOM
-    exports; `get_schematic_view`; `snapshot_project`; `run_drc`, design review and the
-    manufacturing tools (through DRC); and the PCB PNG render.
-  - Several of these are reads.
-  - Decided for `run_erc`, 2026-11-21 (`docs/development/2026-11-21-02-ERC_on_a_copy.md`): it stays
-    on the project, as a named exception in `docs/RELIABILITY_CONTRACT.md`. A copy was built and
-    reviewed three times, and each review found another way ERC on the copy reported something
-    different from ERC on the project. ERC resolves library tables, model paths and text variables
-    against the folder of the file it is given, and there is no exact check per call to catch the
-    cases the copy misses. The netlist summary and the simulation keep their copies because each
-    call compares kicad-cli's own list of loaded sheets with the copy.
-  - For each remaining tool: a copy only with such an exact check, or a recorded decision.
-  - Closing condition: each runs on a private copy (the walk of `sheet_hierarchy` and
-    `copy_hierarchy` made shared for schematics), or a recorded decision per tool.
-
-## SPICE simulation (plan step 4)
-
+- **~~Other tools still run kicad-cli on the user's project and so create `<project>.kicad_prl`
+  there.~~ Decided 2026-11-21** (`docs/development/2026-11-21-04-kicad_prl_decision.md`): they stay
+  on the project, as one named exception in `docs/RELIABILITY_CONTRACT.md` ("Named exception:
+  kicad-cli on the user's project"), which lists them. A tool moves onto a copy only when an exact
+  per-call check shows the copy gave the project's answer, and the copy removes a write the tool
+  does not already make. `run_erc` was tried on a copy and given up
+  (`docs/development/2026-11-21-02-ERC_on_a_copy.md`).
 - **A model include on a network location is touched before it is refused** (review 2 of the Windows
   CI fixes, `docs/development/2026-11-01-09-Windows_CI_fixes.md`; existed before). The include
   check refuses a path written as a network location, but a mapped network drive (`Z:\m.lib`), or a

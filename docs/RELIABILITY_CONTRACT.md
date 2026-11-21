@@ -54,15 +54,7 @@ Pure documentation or mechanical changes need no invented runtime test matrix.
   readback and error helpers; introduce a shared helper when it gives a repeated
   invariant one owner.
 - **Mutation:** preflight what can be checked before writing. Preserve unrelated
-  objects and content. Named exception: `run_erc` runs kicad-cli on the project,
-  which creates `<project>.kicad_prl` (KiCad's per-user view settings) when there is
-  none, and may rewrite an existing one written for another schema version or
-  holding a value kicad-cli does not accept; a kicad-cli killed past its limit
-  leaves the project's lock file, which the error names. ERC on a private copy
-  reported differently from the project in each of three reviews, and no exact
-  per-call check exists to catch such differences
-  (`docs/development/2026-11-21-02-ERC_on_a_copy.md`). State atomic or partial batch
-  semantics explicitly;
+  objects and content. State atomic or partial batch semantics explicitly;
   preserve compatibility or document the migration. Report any applied work
   when a later step fails.
 - **Evidence:** derive completion fields from observed results. Unsupported or
@@ -70,6 +62,34 @@ Pure documentation or mechanical changes need no invented runtime test matrix.
   and stable error kinds for caller recovery.
 - **Recovery:** distinguish refusal from uncertain persistence. Give the caller
   enough identity and applied-item information to avoid repeating successful work.
+
+### Named exception: kicad-cli on the user's project
+
+Tools that run kicad-cli on the user's files leave KiCad's own files in the project:
+- `<project>.kicad_prl`, KiCad's per-user view settings, is created when there is none. An existing
+  one written for another schema version, or holding a value kicad-cli does not accept, may be
+  rewritten.
+- A kicad-cli killed past its time limit leaves the project's lock file, `~<project>.kicad_pro.lck`,
+  which the error names (`cli::CliTimedOut`).
+
+The tools: `run_erc`, `export_schematic_svg`, `render_schematic_png`, `get_schematic_view`, the
+schematic baseline tools, `export_schematic_pdf`, `export_pdf`, `snapshot_project`,
+`generate_netlist`, `update_pcb_from_schematic`, `export_bom`, `run_drc` and the tools that run it,
+and the PCB PNG render.
+
+Two tools run kicad-cli on a private copy instead: the hierarchy netlist summary and the simulation.
+
+A tool moves onto a copy only when both of these hold:
+1. an exact check on each call shows that the copy gave the project's answer; both copying tools
+   compare kicad-cli's own list of loaded sheets with the copy;
+2. the copy removes a write into the project that the tool does not already make.
+
+`generate_netlist` writes a netlist into the project, and `update_pcb_from_schematic` writes the
+board. The others have no exact check. ERC on a copy was tried and reported differently from the
+project in each of three reviews (`docs/development/2026-11-21-02-ERC_on_a_copy.md`); DRC resolves
+the same kind of project settings. A schematic baseline must also be rendered the same way each time.
+Decided 2026-11-21 by the author and an independent second opinion in agreement
+(`docs/development/2026-11-21-04-kicad_prl_decision.md`).
 
 Review newly introduced suppression at boundaries: ignored persistence results,
 error-to-default conversions, discarded row errors, unchecked casts, and requested
