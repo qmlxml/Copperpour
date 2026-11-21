@@ -24,7 +24,8 @@ Commit `2a128737`:
   non-JLCPCB position file, which reads the user's board, keep the run that does not kill.
 - **`cli_arg`.** Every path argument for kicad-cli in non-test code of `cli.rs` now goes through
   `cli_arg`. It returns an error naming a path that is not valid UTF-8. Before:
-  - `.to_str().unwrap()` panicked, in `run_drc`, the netlist export and twelve other exports;
+  - `.to_str().unwrap()` panicked, in `run_drc` and eleven other exports (24 lines in all; the netlist
+    export had been changed in the netlist summary step);
   - `.to_str().unwrap_or("")` passed an empty argument, in the Gerber, drill, BOM and position
     exports. An empty `--output` makes kicad-cli write into the server's current folder;
   - `export_simulation_netlists` passed a lossy copy of the path.
