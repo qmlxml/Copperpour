@@ -282,3 +282,39 @@ Findings and fixes:
       `a_reused_sheet_is_copied_once_without_being_a_cycle` now name the state in which not acting
       would be wrong, and the test covering it.
     - The summary's absolute-sheet test now pins `in_place`.
+
+## As shipped, against the backlog item
+
+Planned: "one shared hierarchy walk, with the simulation's stricter refusals applied to its result."
+
+Shipped:
+- **One walk.** `sheet_copy.rs` is the one walk and copy for the hierarchy netlist summary and the
+  simulation's snapshot. It covers the project's top-level sheets, text variables, paths as written,
+  cycles, and bounded memory and lists.
+- **The simulation refuses what the summary only reports:** missing, unreadable, unresolvable and
+  cyclic sheets, and sheets outside the project. The reason is `sheet_hierarchy_invalid` or
+  `sheet_outside_project`.
+- **The simulation copies every sheet it reads.** That includes sheets named by an absolute path,
+  whose references in the copy are pointed at the copies by relative paths.
+- **Both tools compare against kicad-cli's own list of the sheets it loaded.** The summary warns on
+  a difference; the simulation refuses.
+- **Both run the walk on a blocking thread** under a 300 s limit, with a count of walks still
+  running and a limit of 8.
+- **The netlist summary gained** the `sheet_files_cycle` warning.
+
+Found and fixed on the way: since the kicad-cli timeout step, the simulation reported kicad-cli
+timeouts as `netlist_export_failed`, because it matched on the old message text. The reason now
+comes from the error's type.
+
+Not shipped, recorded in `docs/BACKLOG.md`: a root schematic that is a symbolic link to a file in
+another folder still has its `Sim.Library` paths rewritten against the linked file's folder.
+
+Commits:
+- `8a5deb43`: implementation;
+- `688eaa2e`: review 1;
+- `bfffbdf7`: review 2;
+- `c5583da9`: review 3.
+
+Gate (`logs/gate-shared-sheet-walk.summary`): 3,856 passed, 0 failed, 120 ignored, `home-untouched`
+PASS. `scripts/run_live_tests.sh all` on kicad-cli 10.0.7 with the system's libngspice: 50 of 50
+simulation live tests, and 9 of 9 DRC, summary and snapshot live tests.
