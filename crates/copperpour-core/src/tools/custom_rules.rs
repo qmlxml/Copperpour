@@ -521,8 +521,8 @@ async fn kicad_verdict(
         ),
     )
     .await?;
-    // The copy is private (a temporary directory), so kicad-cli is killed if
-    // it runs past its timeout.
+    // The copy is private (a temporary directory), so a kicad-cli killed past
+    // its limit leaves its lock file and partial output out of the project.
     let report = match crate::tools::cli::run_drc_on_private_copy(cli, &copy, false).await {
         Ok(report) => report,
         Err(error) => {

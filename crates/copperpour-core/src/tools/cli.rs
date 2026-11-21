@@ -551,6 +551,10 @@ async fn run_cli_owned(
     // folder makes the removal fail, and `TempDir` ignores the failure. The
     // wait has its own limit, so a kicad-cli that cannot be ended is reported
     // rather than holding the call.
+    // A cancelled call drops this future. `kill_on_drop` then kills only the
+    // started process; this guard kills its whole process group as well.
+    #[cfg(unix)]
+    let mut group = GroupKillOnDrop(child.id().and_then(|pid| i32::try_from(pid).ok()));
     let mut stdout = child.stdout.take().context("kicad-cli has no stdout")?;
     let mut stderr = child.stderr.take().context("kicad-cli has no stderr")?;
     let finished = timeout(timeout_dur, async {
@@ -568,6 +572,14 @@ async fn run_cli_owned(
         })
     })
     .await;
+    // From here the call is not cancelled; the arms below end the process
+    // themselves, and a waited-for group's id may be reused.
+    #[cfg(unix)]
+    {
+        if matches!(finished, Ok(Ok(_))) {
+            group.0 = None;
+        }
+    }
     let output = match finished {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
@@ -613,6 +625,24 @@ async fn run_cli_owned(
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+/// Kills the process group `.0` when dropped, unless cleared first. Only for
+/// a group whose leader has not been waited for, so its id is not reused.
+#[cfg(unix)]
+struct GroupKillOnDrop(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: `kill` has no memory effects; a negative pid names the
+            // process group the child leads (`process_group(0)` at spawn).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Kill `child` (on Unix, its whole process group; see [`run_cli_owned`]) and
@@ -829,6 +859,46 @@ pub(crate) mod test_support {
         )
     }
 
+    /// A cancelled call (its future dropped, as the HTTP transport does when
+    /// a client disconnects) kills the wrapper's child too, not only the
+    /// started process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cancelled_call_kills_the_children_of_a_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "wrapper-kicad-cli",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+            "",
+        );
+        let call = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(60), true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .is_err());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let gone = || {
+            !Path::new(&format!("/proc/{}", pid.trim())).exists()
+                || std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                    .is_ok_and(|stat| stat.split_whitespace().nth(2) == Some("Z"))
+        };
+        for _ in 0..50 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone(),
+            "the wrapper's child (pid {}) still runs",
+            pid.trim()
+        );
+    }
+
     /// On the user's project, a kicad-cli that outlives its timeout is killed
     /// too, and the error says what the kill can leave in the project. It
     /// used to be left running; see [`run_cli_owned`] for why that changed.
@@ -880,8 +950,7 @@ pub(crate) mod test_support {
             ),
             "@exit /b 0\r\n",
         );
-        let result =
-            run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_millis(500), true).await;
+        let result = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(2), true).await;
         let Err(error) = result else {
             panic!("the fake kicad-cli sleeps past the timeout");
         };
@@ -901,7 +970,8 @@ pub(crate) mod test_support {
         pub(super) static CLI_LIMIT: Duration;
     }
 
-    /// Run `call` with every kicad-cli limit inside it set to `limit`.
+    /// Run `call` with the limit of every kicad-cli call inside it that takes a
+    /// [`CliRun`] set to `limit`. Calls with a fixed limit ignore it.
     pub(crate) async fn with_cli_limit<T>(
         limit: Duration,
         call: impl std::future::Future<Output = T>,
@@ -2453,7 +2523,7 @@ pub(crate) async fn upgrade_legacy_footprint(
         cli_arg(&input)?,
     ];
     // The input and output are in a private temporary folder with no
-    // project, so kicad-cli is killed if it runs past the limit.
+    // project, so a kill past the limit leaves nothing in the user's files.
     run_cli_owned(cli, &args, Duration::from_secs(60), true).await?;
     let mut upgraded = std::fs::read_dir(&output)
         .with_context(|| "kicad-cli fp upgrade reported success but wrote no output directory")?
@@ -2480,9 +2550,10 @@ pub(crate) async fn upgrade_legacy_footprint(
 /// (`PCBNEW_JOBS_HANDLER::JobUpgrade`).
 pub(crate) async fn resave_board(cli: &str, board: &Path) -> Result<()> {
     let board = cli_arg(board)?;
-    // The callers pass a private copy. kicad-cli is killed on timeout;
-    // otherwise it keeps the copy open, and on Windows its temporary folder
-    // cannot be removed. 120 s: the 85 MB jetson-agx-thor-baseboard demo
+    // The callers pass a private copy, so a kill past the limit leaves its
+    // lock file and partial output out of the user's project. kicad-cli is
+    // waited for after the kill; otherwise it keeps the copy open, and on
+    // Windows its temporary folder cannot be removed. 120 s: the 85 MB jetson-agx-thor-baseboard demo
     // re-saves in 6.2 s and 6.9 s in two runs (KiCad 10.0.7, measured 2026-11-01).
     run_cli_owned(
         cli,

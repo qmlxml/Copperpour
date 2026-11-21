@@ -1,4 +1,4 @@
-# Snapshot exports killed on timeout; paths that are not UTF-8
+# kicad-cli stopped on timeout; paths that are not UTF-8
 
 This step covers two backlog items:
 - "kicad-cli processes": "Manufacturing exports on a staged snapshot are not killed on timeout
@@ -8,6 +8,10 @@ This step covers two backlog items:
   cli.rs). Closing condition: an error instead of a panic."
 
 They were taken together because both change how `tools/cli.rs` builds and runs kicad-cli calls.
+
+Review 3 later made every call kill kicad-cli past its limit, on the user's files too. Statements
+in the sections before review 3 that a call is "not killed" or "left running" describe the code
+before commit `0ee2843b`.
 
 ## Implementation
 
@@ -47,7 +51,8 @@ Findings and fixes:
 1. **The backlog cited this log before it existed.** Written now.
 2. **The kill test called the internal functions with a hand-built run.** So a public function
    that passed the run which does not kill would have passed it.
-   - Fixed: a test can now shorten every kicad-cli limit within one asynchronous task
+   - Fixed: a test can now shorten, within one asynchronous task, the limit of every call made
+     with a `CliRun`
      (`test_support::with_cli_limit`, read by `CliRun::limit`). The test
      `exports_on_a_private_copy_kill_a_timed_out_kicad_cli` calls the functions the package calls,
      with the run the package passes.
@@ -56,10 +61,10 @@ Findings and fixes:
 3. **The handler's choice of run was not tested.** Swapping its two branches would have killed
    kicad-cli on the user's board, and no test would have failed.
    - Fixed: the choice is one function, `board_export_run`, used for both exports.
-   - Test: `only_the_snapshot_board_is_exported_with_the_killing_run`. It failed with the choice
-     reversed.
-4. **Five places still gave a UTF-8 error without naming the path:** ERC, the netlist export, the
-   footprint upgrade and the board re-save. They now go through `cli_arg`.
+   - Test: `only_the_snapshot_board_is_exported_with_the_killing_run`, renamed in review 3 to
+     `only_the_snapshot_board_is_exported_as_a_private_copy`. It failed with the choice reversed.
+4. **Seven places, in four functions, still gave a UTF-8 error without naming the path:** ERC,
+   the netlist export, the footprint upgrade and the board re-save. They now go through `cli_arg`.
 5. **A non-UTF-8 board made `run_drc`'s error name the report path derived from it.** The board
    path is now checked first, and the test checks that the error names it.
 6. **In `sync_live_board` mode, a run_drc error, now including a non-UTF-8 path, is reported as an
@@ -71,7 +76,8 @@ Findings and fixes:
      through a path built by the server.
 7. **The footprint upgrade (`upgrade_legacy_footprint`) runs on its own temporary copy with no
    project, but was not killed on timeout.** It is now killed past its 60 s limit. The ignored live
-   test `legacy_footprint_is_upgraded_by_kicad_cli` passes on kicad-cli 10.0.7.
+   test `legacy_footprint_is_upgraded_by_kicad_cli` passed on kicad-cli 10.0.7 at this pass, and
+   again after review 3.
 8. **The kill test justified "nothing left in the output folder" by a Windows effect, while running
    only on Linux.** On Linux that check would pass without the kill, so it was dropped. The check
    that the process is gone is what the test rests on.
@@ -80,11 +86,13 @@ Findings and fixes:
    leaves that file. This applies to every call that kills, and is not new here. Recorded in
    `docs/BACKLOG.md`.
 10. **Not changed:** the earlier killing callers still pass a plain flag to `run_cli_owned`
-    instead of a `CliRun`, because two of them have limits of their own:
+    instead of a `CliRun`, because some of them have limits of their own (since review 3 the flag
+    only says whether the call is on a private copy):
     - DRC on a private copy;
     - the netlist summary;
     - the simulation netlists;
-    - the board re-save.
+    - the board re-save;
+    - the footprint upgrade (item 7).
 
 ## Review 2 (robustness) and fix pass 2
 
@@ -136,10 +144,11 @@ Findings and fixes:
 6. **A Gerber export makes one temporary file per layer in the system temporary folder, so a kill
    can leave one.** Added to the backlog entry on files a kill leaves.
 7. **The kill tests used a 500 ms limit.** Under load the kill could arrive before the fake wrote
-   its pid. They now use 2 s.
+   its pid. They now use 2 s. `a_timed_out_kicad_cli_is_killed` and the two skip tests in
+   `manufacturing.rs` kept 500 ms until the documentation review; they too now use 2 s.
 
-Found while fixing 2: the routing tool's check of a candidate board recognised a DRC timeout only by
-tokio's `Elapsed`. Its DRC runs on a private copy, whose timeout has been a `CliTimedOut` since the
+Found while fixing finding 2: `apply_specctra_ses` recognised a timeout of the DRC of the candidate
+board it wrote only by tokio's `Elapsed`. Its DRC runs on a private copy, whose timeout has been a `CliTimedOut` since the
 merge with Copperpour `main`. So a timed-out candidate DRC was reported as a failure that a re-check
 might fix, not as one that would time out again.
 - Fixed: `is_timeout` in `pcb_routing.rs` also recognises `CliTimedOut`.
@@ -200,8 +209,9 @@ its lock, and SIGINT is ignored. So SIGTERM before SIGKILL would gain nothing.
 
 Fixed (`run_cli_owned`):
 - **Every kicad-cli is killed.** Past its limit, it is killed with its process group on Unix, and
-  waited for, whether it works on a private copy or on the user's files. A cancelled call kills it
-  too.
+  waited for, whether it works on a private copy or on the user's files. A cancelled call sends it
+  a kill too, without waiting. From the documentation review on, that kill also reaches its process
+  group on Unix (`GroupKillOnDrop`).
 - **`LeftRunning` is gone.** On the user's files, the error says that files kicad-cli was writing
   may be incomplete. It also says that its lock file may remain, what that does, and when it can be
   deleted. The lock is not removed.
@@ -236,10 +246,11 @@ With the kill disabled, both new tests failed.
   running.
 - **F7. One manufacturing call can still occupy a stdio server for up to about 40 minutes**, if
   every export finishes just under its limit, with no progress reported. After a timeout this is
-  now about 20 minutes. Not changed; it is covered by the backlog item "The stdio transport does not
+  now about 20 minutes after a Gerber timeout, or about 30 after a drill timeout. Not changed; it is covered by the backlog item "The stdio transport does not
   read stdin during a call".
-- **F8. A separate process group stops a terminal's Ctrl-C reaching kicad-cli.** Added to the
-  backlog entry on what a kill can leave.
+- **F8. A separate process group stops a terminal's Ctrl-C reaching kicad-cli.** kicad-cli itself
+  ignores SIGINT (measured in the decision above), so this changes the outcome only for a wrapper
+  script that would have stopped on Ctrl-C. Added to the backlog entry on what a kill can leave.
 - **F9. No migration note covered the changes callers can see.** Added:
   `docs/api-migrations/kicad-cli-timeouts-stop-the-process.md`. It covers:
   - the new timeout text;
@@ -250,8 +261,8 @@ With the kill disabled, both new tests failed.
   - `only_the_snapshot_board_is_exported_as_a_private_copy` now says what the choice changes,
     namely the error text.
   - `the_skip_names_the_export_that_timed_out` says when skipping would be wrong: a stall from which
-    a later export would recover. That is unlikely, since the 85 MB jetson demo exports its Gerbers
-    in about 8 s against a 600 s limit.
+    a later export would recover. That is unlikely: the 85 MB jetson demo exported its 38 Gerbers in
+    7.1 s against a 600 s limit (kicad-cli 10.0.7, measured during the documentation review).
   - The compile-time check that only the private-copy run kills is gone with the rule.
 
 ## As shipped, against the backlog items
@@ -287,5 +298,55 @@ Commits:
 - `0ee2843b`: review 3.
 
 Gate (`logs/gate-snapshot-exports-utf8.summary`): 3,839 passed, 0 failed, 118 ignored,
-`home-untouched` PASS. The ignored live test `legacy_footprint_is_upgraded_by_kicad_cli` passes on
-kicad-cli 10.0.7.
+`home-untouched` PASS. The ignored live test `legacy_footprint_is_upgraded_by_kicad_cli`, run
+after the gate, passed on kicad-cli 10.0.7.
+
+## Documentation review and fixes
+
+An independent reviewer checked every claim against the code, the commits and the gate summary.
+
+Confirmed:
+- the limits;
+- the quoted error texts, which match `CliTimedOut`'s output exactly;
+- the counts "24 lines" and "eleven other exports";
+- the gate totals;
+- every name cited;
+- the commit attributions;
+- the attribution of the decision to the two opinions.
+
+No other standing document still describes the old rule.
+
+**Found in the code:** on Unix, a cancelled call's kill reached only the started process, not its
+process group. tokio's `kill_on_drop` signals one process, so a wrapper's children survived.
+- Fixed: a guard, `GroupKillOnDrop`, kills the process group when the call is dropped. It is
+  cleared once the process has been waited for, since a waited-for group's id may be reused.
+- Test: `a_cancelled_call_kills_the_children_of_a_wrapper`. It failed with the guard disarmed.
+
+Corrected in the documents:
+- **Backlog, the cancelled-call entry.** It said a cancelled call on the user's files leaves
+  kicad-cli running, which has not been true since review 3. It also limited the entry to private
+  copies.
+- **Backlog and this log, F8.** They now say that kicad-cli ignores SIGINT, so the process group
+  matters only for wrapper scripts.
+- **This log, opening note.** It now says that review 3 changed the rule, so earlier sections
+  describe the code before it.
+- **This log, test names and counts.**
+  - The renamed test is named under both names.
+  - The count of `.context` sites is seven, in four functions.
+  - Item 10 names the footprint upgrade.
+  - "Every kicad-cli limit" is narrowed to calls made with a `CliRun`.
+  - The worst case after a drill timeout is about 30 minutes.
+- **This log, tests at 500 ms.** `a_timed_out_kicad_cli_is_killed` and the two skip tests still
+  used 500 ms. They now use 2 s, as the other kill tests do.
+- **Sources.**
+  - The jetson figure is now a measurement taken during this review: 38 Gerbers in 7.1 s on
+    kicad-cli 10.0.7. It is used in this log and in the test comment.
+  - The live footprint-upgrade test is cited with the two runs that were actually made.
+- **Migration note.**
+  - It says that a cancelled call now sends a kill.
+  - It quotes the skip warning in full.
+  - It names `apply_specctra_ses` instead of "the candidate check of the routing tools".
+- **Code comments** in `cli.rs` and `custom_rules.rs` no longer say that a call is killed because
+  its copy is private. The copy is what keeps the lock file and partial outputs out of the user's
+  project.
+- **The title** now describes what shipped.

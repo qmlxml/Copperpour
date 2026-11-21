@@ -1846,7 +1846,7 @@ mod package_export_option_tests {
             std::sync::Arc::new(crate::router::ToolRouter::new()),
         );
         let result = crate::tools::cli::test_support::with_cli_limit(
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(2),
             handle_export_manufacturing_package(
                 &json!({
                     "board": board.display().to_string(),
@@ -1886,8 +1886,8 @@ mod package_export_option_tests {
     /// fails at once and the drill export hangs, so the position file is
     /// skipped because of the drill export, not the Gerber one. Skipping would
     /// be wrong if a later export could succeed where this one stalled; on a
-    /// stalled kicad-cli that is unlikely (the 85 MB jetson demo exports its
-    /// Gerbers in about 8 s against a 600 s limit), and the package is
+    /// stalled kicad-cli that is unlikely (the 85 MB jetson demo exported its
+    /// Gerbers in 7.1 s against a 600 s limit, kicad-cli 10.0.7), and the package is
     /// reported incomplete either way.
     #[cfg(unix)]
     #[tokio::test]
@@ -1922,7 +1922,7 @@ mod package_export_option_tests {
             std::sync::Arc::new(crate::router::ToolRouter::new()),
         );
         let result = crate::tools::cli::test_support::with_cli_limit(
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(2),
             handle_export_manufacturing_package(
                 &json!({
                     "board": board.display().to_string(),
