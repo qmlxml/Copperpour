@@ -280,7 +280,7 @@ fn relative_path(from: &Path, to: &Path) -> String {
 /// Rewrite project-relative `Sim.Library` values to live absolute paths, so
 /// KiCad's resolver finds model files the snapshot does not carry. 15 of
 /// KiCad's 18 simulation demos exit 2 without this.
-fn absolute_sim_libraries(source: &str, project_dir: &Path) -> String {
+pub(crate) fn absolute_sim_libraries(source: &str, project_dir: &Path) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find(SIM_LIBRARY_PROPERTY) {

@@ -1056,31 +1056,48 @@ async fn handle_run_erc(
 
     // kicad-cli runs on a copy: on the project itself it creates
     // `<project>.kicad_prl` there (measured on kicad-cli 10.0.7), and this
-    // tool only reads. The copy carries the project's library tables, with
-    // `${KIPRJMOD}` pointing at the project, so ERC finds the project's
-    // libraries: with them its report on pic_programmer and
-    // royalblue54L_feather equals the one on the project, violation for
-    // violation (kicad-cli 10.0.8).
+    // tool only reads. For ERC to see what it sees on the project, the copy
+    // carries the project's library tables, with `${KIPRJMOD}` pointing at
+    // the project, and its relative `Sim.Library` model paths are made
+    // absolute, as the simulation's copy does: kicad-cli resolves both
+    // against the folder of the file it is given. Measured on kicad-cli
+    // 10.0.8, the reports then match on the demos in
+    // `erc_live_on_a_copy_matches_the_project`.
+    if !sch_path.is_file() {
+        return Ok(CallToolResult::error(format!(
+            "Schematic {} does not exist",
+            sch_path.display()
+        )));
+    }
     let root = sch_path.clone();
     let copied = run_walk(move || {
         let staging = tempfile::Builder::new()
             .prefix("copperpour-erc-")
             .tempdir()?;
         let hierarchy = sheet_hierarchy(&root)?;
-        let copied_root = copy_hierarchy(&root, &hierarchy, &staging.path().join("project"), None)?;
         let project_dir = crate::sheet_copy::written_absolute(&root)?
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let models = PathBuf::from(copperpour_sexp::paths::display_path(&project_dir));
+        let rewrite = |_: &Path, source: &str| {
+            crate::simulation::snapshot::absolute_sim_libraries(source, &models)
+        };
+        let copied_root = copy_hierarchy(
+            &root,
+            &hierarchy,
+            &staging.path().join("project"),
+            Some(&rewrite),
+        )?;
         let copy_dir = copied_root
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         crate::sheet_copy::copy_library_tables(&project_dir, &copy_dir)?;
-        Ok((staging, copied_root))
+        Ok((staging, copied_root, project_dir, copy_dir))
     })
     .await;
-    let (_staging, copied_root) = match copied {
+    let (_staging, copied_root, project_dir, copy_dir) = match copied {
         Ok(copied) => copied,
         Err(error) => {
             return Ok(CallToolResult::error(format!(
@@ -1088,7 +1105,14 @@ async fn handle_run_erc(
             )))
         }
     };
-    let report = cli::run_erc_on_private_copy(&ctx.config.kicad_cli, &copied_root).await?;
+    // kicad-cli's own messages name the copy, which is removed when this
+    // call returns; the project folder is what the caller knows.
+    let report = cli::run_erc_on_private_copy(&ctx.config.kicad_cli, &copied_root)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(format!("{error:#}")
+                .replace(&*copy_dir.to_string_lossy(), &project_dir.to_string_lossy()))
+        })?;
     let response = erc_response(&report, min_severity);
 
     // Optionally write the report to a file. The whole response goes in, not
@@ -3272,7 +3296,8 @@ mod erc_copy_tests {
         std::fs::write(
             project.join("top.kicad_sch"),
             "(kicad_sch (version 20250114) (generator \"eeschema\") \
-             (uuid \"00000000-0000-0000-0000-000000000001\") (paper \"A4\"))",
+             (uuid \"00000000-0000-0000-0000-000000000001\") (paper \"A4\") \
+             (property \"Sim.Library\" \"models/a.lib\" (at 0 0 0)))",
         )
         .unwrap();
         std::fs::write(project.join("top.kicad_pro"), "{}").unwrap();
@@ -3283,6 +3308,7 @@ mod erc_copy_tests {
         .unwrap();
         let record = tmp.path().join("input");
         let table = tmp.path().join("table");
+        let sheet = tmp.path().join("sheet");
         // Arguments: sch erc --output <out> --format json --units mm <input>.
         let fake = cli::test_support::write_script(
             tmp.path(),
@@ -3290,10 +3316,12 @@ mod erc_copy_tests {
             &format!(
                 "#!/bin/sh\nprintf '%s' \"$9\" > \"{}\"\n\
                  cp \"$(dirname \"$9\")/sym-lib-table\" \"{}\"\n\
+                 cp \"$9\" \"{}\"\n\
                  : > \"${{9%.kicad_sch}}.kicad_prl\"\n\
                  printf '%s' '{{\"kicad_version\":\"10.0.8\",\"coordinate_units\":\"mm\",\"sheets\":[{{\"path\":\"/\",\"violations\":[]}}]}}' > \"$4\"\n",
                 record.display(),
-                table.display()
+                table.display(),
+                sheet.display()
             ),
             "",
         );
@@ -3318,12 +3346,20 @@ mod erc_copy_tests {
         let input = PathBuf::from(std::fs::read_to_string(&record).unwrap());
         assert!(!input.starts_with(&project), "{}", input.display());
         let copied_table = std::fs::read_to_string(&table).unwrap();
-        let live = project.to_string_lossy().replace('\\', "/");
+        let live = project.to_string_lossy();
         assert!(
             copied_table.contains(&format!("{live}/p.kicad_sym")),
             "{copied_table}"
         );
         assert!(!copied_table.contains("KIPRJMOD"), "{copied_table}");
+        // Model paths resolve against the copy's folder, so they are made
+        // absolute, pointing at the project.
+        let copied_sheet = std::fs::read_to_string(&sheet).unwrap();
+        assert!(!copied_sheet.contains("\"models/a.lib\""), "{copied_sheet}");
+        assert!(
+            copied_sheet.contains(&*project.join("models/a.lib").to_string_lossy()),
+            "{copied_sheet}"
+        );
     }
 
     #[test]
@@ -3341,12 +3377,56 @@ mod erc_copy_tests {
         crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
         let text = std::fs::read_to_string(copy.join("fp-lib-table")).unwrap();
         assert!(!text.contains("KIPRJMOD"), "{text}");
-        assert_eq!(
-            text.matches(&*project.to_string_lossy().replace('\\', "/"))
-                .count(),
-            2
-        );
+        assert_eq!(text.matches(&*project.to_string_lossy()).count(), 2);
         assert!(!copy.join("sym-lib-table").exists());
+    }
+
+    /// A row of type `Table` loads another table file, whose own
+    /// `${KIPRJMOD}` rows would mean the copy: the nested table is copied
+    /// with the same rewrite, and the row keeps naming it in the copy.
+    #[test]
+    fn a_nested_library_table_is_copied_with_its_rows_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        let copy = tmp.path().join("c");
+        std::fs::create_dir_all(project.join("tables")).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(
+            project.join("sym-lib-table"),
+            "(sym_lib_table (lib (name \"sub\")(type \"Table\")(uri \"${KIPRJMOD}/tables/sub-sym-lib-table\")))",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("tables/sub-sym-lib-table"),
+            "(sym_lib_table (lib (name \"a\")(type \"KiCad\")(uri \"${KIPRJMOD}/a.kicad_sym\")))",
+        )
+        .unwrap();
+        crate::sheet_copy::copy_library_tables(&project, &copy).unwrap();
+        let top = std::fs::read_to_string(copy.join("sym-lib-table")).unwrap();
+        assert!(
+            top.contains("\"${KIPRJMOD}/tables/sub-sym-lib-table\""),
+            "{top}"
+        );
+        let nested = std::fs::read_to_string(copy.join("tables/sub-sym-lib-table")).unwrap();
+        assert!(
+            nested.contains(&format!("{}/a.kicad_sym", project.to_string_lossy())),
+            "{nested}"
+        );
+    }
+
+    /// A double quote cannot be written into a table string; such a project
+    /// folder is refused rather than given a table kicad-cli skips.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_folder_with_a_double_quote_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("q\"uote");
+        let copy = tmp.path().join("c");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(project.join("sym-lib-table"), "(sym_lib_table)").unwrap();
+        let error = crate::sheet_copy::copy_library_tables(&project, &copy).unwrap_err();
+        assert!(error.to_string().contains("double quote"), "{error:#}");
     }
 
     /// ERC through the tool, on a copy, gives the report kicad-cli gives on
@@ -3370,13 +3450,41 @@ mod erc_copy_tests {
         }
         let demos = PathBuf::from(std::env::var_os("KICAD_DEMOS").unwrap());
         let cli_path = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
-        for (demo, root) in [
-            ("pic_programmer", "pic_programmer.kicad_sch"),
-            ("royalblue54L_feather", "RoyalBlue54L-Feather.kicad_sch"),
+        // Projects with project libraries, with relative SPICE model paths
+        // (laser_driver, buck_conv), with an IBIS model, and with the symbol
+        // table loaded through a nested table (the last entry).
+        for (demo, root, nested) in [
+            ("pic_programmer", "pic_programmer.kicad_sch", false),
+            (
+                "royalblue54L_feather",
+                "RoyalBlue54L-Feather.kicad_sch",
+                false,
+            ),
+            ("simulation/laser_driver", "laser_driver.kicad_sch", false),
+            (
+                "simulation/power_supplies/buck_conv",
+                "buck_conv.kicad_sch",
+                false,
+            ),
+            ("simulation/ibis", "ibis.kicad_sch", false),
+            ("pic_programmer", "pic_programmer.kicad_sch", true),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("project");
             copy_tree(&demos.join(demo), &project);
+            if nested {
+                std::fs::rename(
+                    project.join("sym-lib-table"),
+                    project.join("sub-sym-lib-table"),
+                )
+                .unwrap();
+                std::fs::write(
+                    project.join("sym-lib-table"),
+                    "(sym_lib_table (version 7) (lib (name \"sub\")(type \"Table\")\
+                     (uri \"${KIPRJMOD}/sub-sym-lib-table\")(options \"\")(descr \"\")))",
+                )
+                .unwrap();
+            }
             let _ = std::fs::remove_file(project.join(root).with_extension("kicad_prl"));
             let before: Vec<_> = std::fs::read_dir(&project)
                 .unwrap()
@@ -3401,10 +3509,15 @@ mod erc_copy_tests {
                 "{demo}: the project gained a file"
             );
             let direct = cli::run_erc(&cli_path, &project.join(root)).await.unwrap();
+            let on_copy = body(&result);
             assert_eq!(
-                body(&result),
+                on_copy,
                 erc_response(&direct, "warning"),
                 "{demo}: the report on the copy differs"
+            );
+            assert!(
+                !on_copy.to_string().contains("copperpour-erc-"),
+                "{demo}: the report names the temporary copy"
             );
         }
     }

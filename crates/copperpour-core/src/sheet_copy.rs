@@ -595,38 +595,95 @@ pub(crate) fn copy_destinations(
 /// by `project_dir`, so kicad-cli on the copy finds the project's own
 /// libraries where they are. Without them ERC on a copy reports every symbol
 /// and footprint from a project library as missing: 190 violations instead of
-/// 44 on pic_programmer (kicad-cli 10.0.8). A table that is missing is
-/// skipped; one that is not a regular file or is over 16 MB is refused.
+/// 44 on pic_programmer (kicad-cli 10.0.8).
+///
+/// - The folder is written as it is, back slashes included: kicad-cli 10.0.8
+///   reads a table's strings without unescaping (a folder named `back\slash`
+///   worked written raw and failed written `back\\slash`), which is also how
+///   KiCad expands `${KIPRJMOD}` itself. A folder containing `"` cannot be
+///   written into a table string, so it is refused.
+/// - A row of type `Table`, which loads another table file in place, keeps its
+///   `${KIPRJMOD}`, now meaning the copy, and that table is copied beside it
+///   with the same treatment, so its own rows name the project too.
+/// - A table that is missing is skipped; one that is not a regular file or
+///   is over 16 MB is refused.
 pub(crate) fn copy_library_tables(project_dir: &Path, copy_dir: &Path) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    // KiCad writes paths in a table with forward slashes; the value goes
-    // inside a quoted string, so `\` and `"` are escaped.
-    let live = project_dir
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('"', "\\\"");
-    for name in ["sym-lib-table", "fp-lib-table"] {
-        let table = project_dir.join(name);
-        let metadata = match std::fs::metadata(&table) {
-            Err(_) => continue,
-            Ok(metadata) => metadata,
-        };
-        if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
-            return Err(SheetHierarchyInvalid(format!(
-                "the library table {} is not a regular file of at most {MAX_PROJECT_FILE_BYTES} \
-                 bytes",
-                table.display()
-            ))
-            .into());
-        }
-        let text = std::fs::read_to_string(&table)
-            .with_context(|| format!("cannot read {}", table.display()))?;
-        let text = text
-            .replace("${KIPRJMOD}", &live)
-            .replace("$(KIPRJMOD)", &live);
-        std::fs::write(copy_dir.join(name), text)
-            .with_context(|| format!("cannot copy {}", table.display()))?;
+    let live = project_dir.to_string_lossy().into_owned();
+    if live.contains('"') {
+        return Err(SheetHierarchyInvalid(format!(
+            "the project folder {} contains a double quote, which cannot be written into a \
+             library table for the copy",
+            project_dir.display()
+        ))
+        .into());
     }
+    for name in ["sym-lib-table", "fp-lib-table"] {
+        copy_library_table(project_dir, copy_dir, Path::new(name), &live, 0)?;
+    }
+    Ok(())
+}
+
+/// How deep tables may load tables; deeper rows are left as written.
+const MAX_TABLE_DEPTH: usize = 8;
+
+fn copy_library_table(
+    project_dir: &Path,
+    copy_dir: &Path,
+    relative: &Path,
+    live: &str,
+    depth: usize,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let table = project_dir.join(relative);
+    let metadata = match std::fs::metadata(&table) {
+        Err(_) => return Ok(()),
+        Ok(metadata) => metadata,
+    };
+    if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
+        return Err(SheetHierarchyInvalid(format!(
+            "the library table {} is not a regular file of at most {MAX_PROJECT_FILE_BYTES} bytes",
+            table.display()
+        ))
+        .into());
+    }
+    let source = std::fs::read_to_string(&table)
+        .with_context(|| format!("cannot read {}", table.display()))?;
+    // The rows that load another table, by their URI as written.
+    let mut nested: Vec<String> = Vec::new();
+    if let Ok(tree) = parse_sexp(&source) {
+        for row in tree.find_all("lib") {
+            if row.find_str("type") == Some("Table") {
+                if let Some(uri) = row.find_str("uri") {
+                    nested.push(uri.to_string());
+                }
+            }
+        }
+    }
+    let mut text = source
+        .replace("${KIPRJMOD}", live)
+        .replace("$(KIPRJMOD)", live);
+    for uri in &nested {
+        let rest = uri
+            .strip_prefix("${KIPRJMOD}")
+            .or_else(|| uri.strip_prefix("$(KIPRJMOD)"));
+        let Some(rest) = rest else {
+            continue;
+        };
+        if depth >= MAX_TABLE_DEPTH {
+            continue;
+        }
+        let expanded = uri
+            .replace("${KIPRJMOD}", live)
+            .replace("$(KIPRJMOD)", live);
+        text = text.replace(&format!("\"{expanded}\""), &format!("\"{uri}\""));
+        let nested_relative = PathBuf::from(rest.trim_start_matches(['/', '\\']));
+        if let Some(parent) = copy_dir.join(&nested_relative).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        copy_library_table(project_dir, copy_dir, &nested_relative, live, depth + 1)?;
+    }
+    std::fs::write(copy_dir.join(relative), text)
+        .with_context(|| format!("cannot copy {}", table.display()))?;
     Ok(())
 }
 
