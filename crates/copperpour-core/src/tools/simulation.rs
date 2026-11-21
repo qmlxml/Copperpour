@@ -1818,18 +1818,36 @@ async fn inspect_design(
         .tempdir()?;
     let source = scratch.path().join("src");
     std::fs::create_dir(&source)?;
-    let snapshot = snapshot::take_snapshot(schematic, &source)?;
+    // The walk, the copy, the hash and the exclusion flags read and parse
+    // every sheet, so they run on a blocking thread under a time limit, as
+    // the netlist summary's walk does. The flags come from the snapshot's own
+    // sheet files, so other sessions need not wait for this parse (step 4b
+    // review 2); the export lock below covers the export and its includes.
+    let prepared = {
+        let schematic = schematic.to_path_buf();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let snapshot = snapshot::take_snapshot(&schematic, &source)?;
+            let sources_hash = hash_sources(&source)?;
+            let exclusions = sim_exclusions(&source);
+            Ok::<_, anyhow::Error>((snapshot, sources_hash, exclusions))
+        })
+    };
+    let (snapshot, sources_hash, exclusions) =
+        match tokio::time::timeout(crate::sheet_copy::WALK_TIMEOUT, prepared).await {
+            Ok(joined) => joined??,
+            Err(_) => anyhow::bail!(
+                "reading and copying the schematic's sheets did not finish within {} s; a sheet \
+                 file may be on a storage device or network share that does not respond",
+                crate::sheet_copy::WALK_TIMEOUT.as_secs()
+            ),
+        };
     let project_dir = schematic
         .canonicalize()?
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let compatibility = Compatibility::from_project_file(&schematic.with_extension("kicad_pro"));
-    let sources_hash = hash_sources(&source)?;
-    // Read before taking the export lock: the flags come from the snapshot's
-    // own sheet files, so other sessions need not wait for this parse (step
-    // 4b review 2). The lock covers the export and the read of its includes.
-    let exclusions = sim_exclusions(&source);
     let _export_guard = EXPORT_LOCK.lock().await;
     let netlists = cli::export_simulation_netlists(
         kicad_cli,

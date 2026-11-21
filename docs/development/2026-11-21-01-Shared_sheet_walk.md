@@ -114,3 +114,92 @@ Findings and fixes:
 
    `an_absolute_sheet_outside_the_project_is_refused` passes on the old code too; it is kept as a
    regression test.
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer ran the walk and the snapshot as temporary unit tests, with depth and memory
+measurements. It did not run kicad-cli.
+
+Findings 1 to 5: the redirect added in fix pass 1 did not apply in four situations, and nothing
+reported it when it did not. It was a plain text replacement of the resolved path written with one
+space. In each situation kicad-cli read the project's file, while the hash and the exclusion flags
+read the copy: the defect review 1 had fixed.
+- **Windows.** KiCad stores sheet file names with forward slashes (`SCH_SHEET::SetFileName`), while
+  the resolved path has back slashes. So the replacement never matched a file KiCad saved. The unit
+  test would also have failed on Windows CI, because it wrote the path with single back slashes.
+- **Other spacing, or a doubled separator.** Measured: neither was redirected.
+- **A sheet reached both by a relative and by an absolute path.** It was in `copied`, so it was
+  never redirected. Measured.
+- **A project opened through a link.** A sheet that is inside the project only by its resolved path
+  was accepted but neither copied nor redirected. Measured.
+- **Copy location.** The redirect computed the copy's location differently from `copy_hierarchy`,
+  so in one layout it named a file that did not exist. Measured.
+
+Fixed:
+- **Every sheet a simulation reads is copied, including every sheet reached by an absolute path.**
+  Each such sheet is inside the project by then, or it was refused.
+- **Copy locations are computed once,** by `copy_destinations`, which `copy_hierarchy` also uses.
+- **Each `Sheetfile` value is resolved in the copy as the walk resolves it** (`sheet_file_values`
+  and `redirect_sheet_files`). That covers text variables, both separators, `..` and any white
+  space between the tokens. An absolute name that resolves to a copied sheet is replaced by the
+  copy's path, written with forward slashes as KiCad writes it.
+- **The result is checked after the copy.** If any copied sheet still names a copied sheet by its
+  path in the project, the snapshot is refused, with an error naming both.
+
+Tests:
+- `every_spelling_of_an_absolute_sheet_name_is_redirected`: a name spread over lines with tabs, a
+  doubled separator, and the same sheet reached by a relative path;
+- `a_reference_left_pointing_at_the_project_is_found`;
+- the existing absolute-path test, now written with forward slashes as KiCad writes them. The test
+  helpers in `snapshot.rs` and `sch_export.rs` write file names that way.
+
+Control: with the redirect disabled, both unit tests failed, through the check after the copy. The
+two snapshot live tests and the four summary live tests pass on kicad-cli 10.0.7.
+
+`linked_folders_are_judged_as_kicad_reads_them` now also checks that the sheet named by the
+resolved path is redirected. Since that sheet is copied, the copy keeps both spellings' folders
+below their common folder, and the copied root lies one level deeper.
+
+6. **The chain of sheets above each queued sheet was copied for every entry (low; crafted input).**
+   Measured: 4.6 GB at depth 9,999, when each sheet also names one shared sheet.
+   - Fixed: the chain is shared between entries (`Above`, a reference-counted list).
+   - Test: `a_deep_design_with_many_cycles_stays_bounded`, 2,000 sheets deep, each naming a shared
+     sheet and the root. It finishes in about 1 s.
+7. **The simulation's walk ran on an async worker thread with no time limit.** The netlist summary's
+   walk had both.
+   - Fixed: `inspect_design` runs the snapshot, the hash and the exclusion flags on a blocking
+     thread, under the same 300 s limit (`sheet_copy::WALK_TIMEOUT`, moved there from
+     `sch_export.rs`).
+   - Not tested: a test would wait 300 s.
+8. **The copy read each sheet again after the walk had checked it.** A sheet replaced in between by
+   a link to a device, or by a FIFO, or saved by KiCad with a new sub-sheet, was not checked. Fixed:
+   the walk keeps the bytes it read (`contents`, bounded by the 1 GB limit), and the copy writes
+   those.
+9. **Error messages and warning lists had no size limit (low; crafted input).** Measured: a 570 MB
+   error message at depth 5,000.
+   - Fixed: the lists of cycles, unresolved names and unread sheets keep 100 entries, and count the
+     rest in one more entry. A cycle names at most its last 20 sheets.
+   - Unresolved names are deduplicated.
+10. **The text rewrite cost grew with the number of redirected sheets.** Fixed by the redirect
+    above, which scans each sheet once.
+
+The reviewer found nothing in these areas:
+- false matches inside text items;
+- escaping;
+- the cost of resolving paths, and Windows path forms;
+- cycle detection;
+- panic paths;
+- two simulations of one project at once.
+
+Found while running the workspace tests after this pass:
+- **A flaky test.** `a_kill_on_timeout_reaches_the_children_of_a_wrapper`, from the kicad-cli
+  timeout step, failed about once in 12 runs. At the check, the killed child's `/proc` folder still
+  existed, but its `stat` file could no longer be read: a process in the middle of exiting. The test
+  took it for a running one.
+- **Fixed:** both wrapper tests now use one helper, `process_is_gone`. It counts a process as ended
+  when its `stat` file cannot be read or its state is zombie or dead. The tests then passed 25 runs
+  in a row.
+- **A clippy finding** on the rewrite's type is fixed with a type alias, `SheetRewrite`.
+
+`scripts/run_live_tests.sh all` passed: 50 of 50 simulation live tests, and 9 of 9 DRC, summary and
+snapshot live tests.

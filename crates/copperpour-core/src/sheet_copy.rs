@@ -48,7 +48,48 @@ pub(crate) struct SheetHierarchy {
     pub(crate) file_names: std::collections::BTreeSet<String>,
     /// Why the project file exists but was not used, if so.
     pub(crate) project_unread: Option<String>,
+    /// The bytes the walk read from each file in `copied` and `in_place`.
+    /// The copy writes these rather than reading the files again, so it
+    /// copies what was checked.
+    pub(crate) contents: std::collections::HashMap<PathBuf, Vec<u8>>,
+    /// The text variables a sheet file name is expanded with.
+    pub(crate) variables: std::collections::HashMap<String, String>,
 }
+
+/// How many entries a list in a [`SheetHierarchy`] keeps before the rest is
+/// counted in one last entry, so a crafted design cannot make an enormous
+/// message.
+pub(crate) const MAX_LISTED: usize = 100;
+
+/// How many sheets of a cycle's chain are named, counted from the repeated
+/// sheet back up.
+const MAX_CHAIN_SHOWN: usize = 20;
+
+/// The sheets above a queued sheet, shared between the entries below one
+/// sheet rather than copied for each.
+struct Above {
+    path: PathBuf,
+    up: Option<std::rc::Rc<Above>>,
+}
+
+fn chain(above: &Option<std::rc::Rc<Above>>) -> impl Iterator<Item = &Path> {
+    std::iter::successors(above.as_deref(), |node| node.up.as_deref())
+        .map(|node| node.path.as_path())
+}
+
+/// `items` kept to [`MAX_LISTED`] entries, the rest counted in one more.
+fn bounded(items: &mut Vec<String>) {
+    if items.len() > MAX_LISTED {
+        let more = items.len() - MAX_LISTED;
+        items.truncate(MAX_LISTED);
+        items.push(format!("and {more} more"));
+    }
+}
+
+/// Limit for reading and copying the sheets, before kicad-cli starts. A
+/// read from a network share whose server stopped answering can block
+/// without end; the thread stays blocked, but the call is answered.
+pub(crate) const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// More sheet files than any real design has. A symbolic link that names its
 /// own folder makes the paths grow with each level; the system's limit on
@@ -122,10 +163,13 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
         unresolved: Vec::new(),
         file_names: std::collections::BTreeSet::new(),
         project_unread,
+        contents: std::collections::HashMap::new(),
+        variables: std::collections::HashMap::new(),
     };
     // (file, copied, the sheets above it): a file is copied unless an
     // absolute path led to it.
-    let mut queue: Vec<(PathBuf, bool, Vec<PathBuf>)> = vec![(root.clone(), true, Vec::new())];
+    let mut queue: Vec<(PathBuf, bool, Option<std::rc::Rc<Above>>)> =
+        vec![(root.clone(), true, None)];
     let declared: Vec<&str> = project["schematic"]["top_level_sheets"]
         .as_array()
         .map(|sheets| {
@@ -141,7 +185,7 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     if declared.len() > 1 && named {
         for file in declared.iter().rev() {
             match sheet_reference(file, project_dir) {
-                Ok((path, absolute)) => queue.push((path, !absolute, Vec::new())),
+                Ok((path, absolute)) => queue.push((path, !absolute, None)),
                 Err(reason) => hierarchy.unresolved.push(format!(
                     "{file} (top-level sheet in {}): {reason}",
                     project_file.display()
@@ -211,7 +255,8 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
         } else {
             hierarchy.in_place.push(file.clone());
         }
-        let tree = match std::str::from_utf8(&text)
+        let text = hierarchy.contents.entry(file.clone()).or_insert(text);
+        let tree = match std::str::from_utf8(text)
             .map_err(|error| error.to_string())
             .and_then(|text| parse_sexp(text).map_err(|error| error.to_string()))
         {
@@ -229,17 +274,21 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
             let resolved = expand_text_variables(name, &variables)
                 .and_then(|expanded| sheet_reference(&expanded, dir));
             match resolved {
-                Ok((path, _)) if path == file || above.contains(&path) => {
-                    let chain: Vec<String> = above
-                        .iter()
-                        .chain([&file, &path])
+                Ok((path, _)) if path == file || chain(&above).any(|sheet| sheet == path) => {
+                    let mut shown: Vec<String> = chain(&above)
+                        .take(MAX_CHAIN_SHOWN)
                         .map(|sheet| sheet.display().to_string())
                         .collect();
-                    hierarchy.cycles.push(chain.join(" > "));
+                    shown.reverse();
+                    shown.push(file.display().to_string());
+                    shown.push(path.display().to_string());
+                    hierarchy.cycles.push(shown.join(" > "));
                 }
                 Ok((path, absolute)) => {
-                    let mut below = above.clone();
-                    below.push(file.clone());
+                    let below = Some(std::rc::Rc::new(Above {
+                        path: file.clone(),
+                        up: above.clone(),
+                    }));
                     queue.push((path, copied && !absolute, below));
                 }
                 Err(reason) => hierarchy
@@ -252,12 +301,18 @@ pub(crate) fn sheet_hierarchy(root: &Path) -> anyhow::Result<SheetHierarchy> {
     hierarchy.missing.dedup();
     hierarchy.in_place.sort();
     hierarchy.in_place.dedup();
-    let copied = &hierarchy.copied;
+    let copied: std::collections::HashSet<&PathBuf> = hierarchy.copied.iter().collect();
     hierarchy.in_place.retain(|file| !copied.contains(file));
     // The same chain is found twice when its sheets are walked both as
     // copied and as read in place.
     hierarchy.cycles.sort();
     hierarchy.cycles.dedup();
+    hierarchy.unresolved.sort();
+    hierarchy.unresolved.dedup();
+    bounded(&mut hierarchy.cycles);
+    bounded(&mut hierarchy.unresolved);
+    bounded(&mut hierarchy.unread);
+    hierarchy.variables = variables;
     Ok(hierarchy)
 }
 
@@ -339,15 +394,56 @@ pub(crate) fn copy_hierarchy(
     root: &Path,
     hierarchy: &SheetHierarchy,
     into: &Path,
-    rewrite: Option<&dyn Fn(&str) -> String>,
+    rewrite: Option<SheetRewrite<'_>>,
 ) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    let (destinations, copied_root) = copy_destinations(root, &hierarchy.copied, into)?;
+    for (file, destination) in &destinations {
+        let bytes = hierarchy
+            .contents
+            .get(file)
+            .with_context(|| format!("the walk did not read sheet {}", file.display()))?;
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let written = match rewrite {
+            None => std::fs::write(destination, bytes),
+            Some(rewrite) => {
+                let source = std::str::from_utf8(bytes)
+                    .with_context(|| format!("sheet {} is not UTF-8", file.display()))?;
+                std::fs::write(destination, rewrite(file, source))
+            }
+        };
+        written.with_context(|| format!("cannot copy sheet {}", file.display()))?;
+    }
+    let root = written_absolute(root)?;
+    let project = root.with_extension("kicad_pro");
+    if project.is_file() {
+        std::fs::copy(&project, copied_root.with_extension("kicad_pro"))
+            .with_context(|| format!("cannot copy {}", project.display()))?;
+    }
+    Ok(copied_root)
+}
+
+/// A change applied to each copied sheet's text: given the sheet's path in the
+/// project and its text, the text to write.
+pub(crate) type SheetRewrite<'a> = &'a dyn Fn(&Path, &str) -> String;
+
+/// Where [`copy_hierarchy`] puts each of `copied` (and the root) under
+/// `into`: each file keeps its path relative to the deepest folder that
+/// holds them all and the root's folder.
+pub(crate) fn copy_destinations(
+    root: &Path,
+    copied: &[PathBuf],
+    into: &Path,
+) -> anyhow::Result<(std::collections::BTreeMap<PathBuf, PathBuf>, PathBuf)> {
     use anyhow::Context as _;
     let root = written_absolute(root)?;
     let mut common = root
         .parent()
         .context("schematic has no parent folder")?
         .to_path_buf();
-    for file in &hierarchy.copied {
+    for file in copied {
         while !file.starts_with(&common) {
             if !common.pop() {
                 anyhow::bail!(
@@ -360,31 +456,11 @@ pub(crate) fn copy_hierarchy(
     }
     let place =
         |file: &Path| -> anyhow::Result<PathBuf> { Ok(into.join(file.strip_prefix(&common)?)) };
-    for file in &hierarchy.copied {
-        let destination = place(file)?;
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match rewrite {
-            None => {
-                std::fs::copy(file, &destination)
-                    .with_context(|| format!("cannot copy sheet {}", file.display()))?;
-            }
-            Some(rewrite) => {
-                let source = std::fs::read_to_string(file)
-                    .with_context(|| format!("cannot read sheet {}", file.display()))?;
-                std::fs::write(&destination, rewrite(&source))
-                    .with_context(|| format!("cannot copy sheet {}", file.display()))?;
-            }
-        }
+    let mut destinations = std::collections::BTreeMap::new();
+    for file in copied {
+        destinations.insert(file.clone(), place(file)?);
     }
-    let copied_root = place(&root)?;
-    let project = root.with_extension("kicad_pro");
-    if project.is_file() {
-        std::fs::copy(&project, copied_root.with_extension("kicad_pro"))
-            .with_context(|| format!("cannot copy {}", project.display()))?;
-    }
-    Ok(copied_root)
+    Ok((destinations, place(&root)?))
 }
 
 /// `path` made absolute, with `.` dropped and each `..` removing the folder
@@ -401,4 +477,53 @@ pub(crate) fn written_absolute(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheets(files: &[String]) -> String {
+        let mut text = String::from("(kicad_sch (version 20250114) (generator \"eeschema\")\n");
+        for file in files {
+            text.push_str(&format!("  (sheet (property \"Sheetfile\" \"{file}\"))\n"));
+        }
+        text.push_str(")\n");
+        text
+    }
+
+    /// A chain 2,000 sheets deep in which every sheet also names a shared
+    /// sheet and the root: the walk shares the list of sheets above each
+    /// entry instead of copying it (a copy per entry grew to 1.17 GB at depth
+    /// 5,000 in review 2), and the cycle list is cut to its limit with each
+    /// chain cut to its last sheets.
+    #[test]
+    fn a_deep_design_with_many_cycles_stays_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let depth = 2_000;
+        std::fs::write(tmp.path().join("leaf.kicad_sch"), sheets(&[])).unwrap();
+        for level in 0..depth {
+            let mut children = vec!["leaf.kicad_sch".to_string(), "s0.kicad_sch".to_string()];
+            if level + 1 < depth {
+                children.push(format!("s{}.kicad_sch", level + 1));
+            }
+            std::fs::write(
+                tmp.path().join(format!("s{level}.kicad_sch")),
+                sheets(&children),
+            )
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let hierarchy = sheet_hierarchy(&tmp.path().join("s0.kicad_sch")).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(hierarchy.copied.len(), depth + 1);
+        assert_eq!(hierarchy.cycles.len(), MAX_LISTED + 1);
+        assert_eq!(
+            hierarchy.cycles.last().unwrap(),
+            &format!("and {} more", depth - MAX_LISTED)
+        );
+        for cycle in &hierarchy.cycles[..MAX_LISTED] {
+            assert!(cycle.split(" > ").count() <= MAX_CHAIN_SHOWN + 2, "{cycle}");
+        }
+    }
 }

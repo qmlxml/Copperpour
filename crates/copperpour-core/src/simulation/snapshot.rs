@@ -40,7 +40,7 @@ pub(crate) struct Snapshot {
 /// named in a way the walk cannot resolve, part of a cycle, or outside the
 /// project folder.
 pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
-    use crate::sheet_copy::{copy_hierarchy, sheet_hierarchy, written_absolute};
+    use crate::sheet_copy::{copy_destinations, copy_hierarchy, sheet_hierarchy, written_absolute};
     let project_dir = root
         .canonicalize()
         .with_context(|| format!("cannot resolve schematic {}", root.display()))?
@@ -104,59 +104,47 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
         .into());
     }
 
-    // A sheet named by an absolute path inside the project is copied too, and
-    // the reference to it in the copy is pointed at the copy: otherwise
-    // kicad-cli reads the project's file, whose relative `Sim.Library` values
-    // were never rewritten, and the snapshot's hash and its
-    // exclude-from-simulation flags miss that sheet. A reference spelled
-    // differently from the resolved path (with `..` or a text variable) is
-    // left as written, and kicad-cli then reads the project's file.
+    // A sheet named by an absolute path is copied too (every such sheet is
+    // inside the project by now), and every absolute reference to a copied
+    // sheet is pointed at its copy, so kicad-cli, the snapshot's hash and its
+    // exclude-from-simulation flags all read the copy. Otherwise kicad-cli
+    // would read the project's file, whose relative `Sim.Library` values were
+    // never rewritten.
     let mut hierarchy = hierarchy;
-    let (moved, elsewhere): (Vec<PathBuf>, Vec<PathBuf>) = hierarchy
-        .in_place
-        .drain(..)
-        .partition(|sheet| sheet.starts_with(&root_dir));
+    let in_place = std::mem::take(&mut hierarchy.in_place);
+    hierarchy.copied.extend(in_place);
     let mut locks_present = Vec::new();
-    for sheet in hierarchy.copied.iter().chain(&moved).chain(&elsewhere) {
+    for sheet in &hierarchy.copied {
         if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
             if lock.exists() {
                 locks_present.push(lock);
             }
         }
     }
-    let redirect: Vec<(String, String)> = moved
-        .iter()
-        .filter_map(|sheet| {
-            let relative = sheet.strip_prefix(&root_dir).ok()?;
-            Some((
-                escape(&sheet.to_string_lossy()),
-                escape(&into.join(relative).to_string_lossy()),
-            ))
-        })
-        .collect();
-    hierarchy.copied.extend(moved);
-    hierarchy.in_place = elsewhere;
-    let rewrite = |source: &str| {
-        let mut text = absolute_sim_libraries(source, &written_dir);
-        for (from, to) in &redirect {
-            for property in ["Sheetfile", "Sheet file"] {
-                text = text.replace(
-                    &format!("(property \"{property}\" \"{from}\""),
-                    &format!("(property \"{property}\" \"{to}\""),
-                );
-            }
-        }
-        text
+    let (destinations, _) = copy_destinations(root, &hierarchy.copied, into)?;
+    let variables = &hierarchy.variables;
+    let rewrite = |_file: &Path, source: &str| {
+        let text = absolute_sim_libraries(source, &written_dir);
+        redirect_sheet_files(&text, variables, &destinations)
     };
     let root_sheet = copy_hierarchy(root, &hierarchy, into, Some(&rewrite))?;
-
-    for sheet in hierarchy.copied.iter().chain(&hierarchy.in_place) {
-        if let Some(lock) = copperpour_sexp::writer::kicad_editor_lock_path(sheet) {
-            if lock.exists() {
-                locks_present.push(lock);
-            }
+    // Checked rather than assumed: a reference the rewrite did not reach
+    // would have kicad-cli read the project's file.
+    for (original, copy) in &destinations {
+        let text = std::fs::read_to_string(copy)?;
+        if let Some(missed) = absolute_references(&text, variables)
+            .into_iter()
+            .find(|path| destinations.contains_key(path))
+        {
+            bail!(
+                "the copy of sheet {} still names {} by its path in the project, so kicad-cli \
+                 would read that file instead of its copy",
+                original.display(),
+                missed.display()
+            );
         }
     }
+
     let project_file = root_dir.join(root.file_name().context("schematic has no file name")?);
     let project_file = project_file.with_extension("kicad_pro");
     if let Some(name) = project_file.file_name() {
@@ -172,6 +160,84 @@ pub(crate) fn take_snapshot(root: &Path, into: &Path) -> Result<Snapshot> {
         root_sheet,
         locks_present,
     })
+}
+
+/// The value spans of every `(property "Sheetfile" "...")` (or the older
+/// `"Sheet file"`) in `text`, whatever the white space between the tokens,
+/// with their unescaped values.
+fn sheet_file_values(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find("(property") {
+        let start = from + offset;
+        from = start + "(property".len();
+        let rest = &text[from..];
+        let after_name = ["\"Sheetfile\"", "\"Sheet file\""]
+            .iter()
+            .find_map(|name| rest.trim_start().strip_prefix(name));
+        let Some(after_name) = after_name else {
+            continue;
+        };
+        let value_rest = after_name.trim_start();
+        let Some(value) = value_rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = closing_quote(value) else {
+            continue;
+        };
+        let value_start = text.len() - value.len();
+        found.push((value_start..value_start + end, unescape(&value[..end])));
+    }
+    found
+}
+
+/// The absolute paths `text`'s sheets name, resolved as the walk resolves
+/// them; names the walk cannot resolve are left out (it refused them).
+fn absolute_references(
+    text: &str,
+    variables: &std::collections::HashMap<String, String>,
+) -> Vec<PathBuf> {
+    sheet_file_values(text)
+        .into_iter()
+        .filter_map(|(_, value)| {
+            let expanded = crate::sheet_copy::expand_text_variables(&value, variables).ok()?;
+            match crate::sheet_copy::sheet_reference(&expanded, Path::new("/")) {
+                Ok((path, true)) => Some(path),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `text` with every sheet file name that is an absolute path to one of
+/// `destinations`' keys replaced by that key's copy. The name is resolved as
+/// the walk resolves it (text variables, separators, `..`), so the spelling
+/// in the file does not matter.
+fn redirect_sheet_files(
+    text: &str,
+    variables: &std::collections::HashMap<String, String>,
+    destinations: &std::collections::BTreeMap<PathBuf, PathBuf>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (span, value) in sheet_file_values(text) {
+        let target = crate::sheet_copy::expand_text_variables(&value, variables)
+            .ok()
+            .and_then(|expanded| {
+                match crate::sheet_copy::sheet_reference(&expanded, Path::new("/")) {
+                    Ok((path, true)) => destinations.get(&path),
+                    _ => None,
+                }
+            });
+        if let Some(copy) = target {
+            out.push_str(&text[last..span.start]);
+            // KiCad writes sheet file names with forward slashes.
+            out.push_str(&escape(&copy.to_string_lossy().replace('\\', "/")));
+            last = span.end;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// Rewrite project-relative `Sim.Library` values to live absolute paths, so
@@ -267,6 +333,8 @@ mod tests {
         let sheets: String = children
             .iter()
             .map(|(name, file)| {
+                // KiCad writes sheet file names with forward slashes.
+                let file = file.replace('\\', "/");
                 format!(
                     "(sheet (at 0 0) (size 10 10) (uuid \"00000000-0000-0000-0000-000000000002\") \
                      (property \"Sheetname\" \"{name}\" (at 0 0 0)) \
@@ -535,9 +603,61 @@ mod tests {
         assert!(out.path().join("sub/a.kicad_sch").is_file());
         assert!(out.path().join("sub/b.kicad_sch").is_file());
         let copied_root = std::fs::read_to_string(&snapshot.root_sheet).unwrap();
-        let copy = escape(&out.path().join("sub/a.kicad_sch").to_string_lossy());
+        let slashed = |path: &Path| escape(&path.to_string_lossy().replace('\\', "/"));
+        let copy = slashed(&out.path().join("sub").join("a.kicad_sch"));
         assert!(copied_root.contains(&copy), "{copied_root}");
-        assert!(!copied_root.contains(&escape(&child.to_string_lossy())));
+        assert!(!copied_root.contains(&slashed(&child)), "{copied_root}");
+    }
+
+    /// The redirect resolves each sheet file name as the walk does, so a
+    /// name laid out over several lines, with a doubled separator, or also
+    /// reached by a relative path elsewhere, still names the copy.
+    #[test]
+    fn every_spelling_of_an_absolute_sheet_name_is_redirected() {
+        let project = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("sub")).unwrap();
+        let child = project.path().join("sub").join("a.kicad_sch");
+        std::fs::write(&child, sheet(&[])).unwrap();
+        let doubled = format!(
+            "{}//a.kicad_sch",
+            project
+                .path()
+                .join("sub")
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        let spread = format!(
+            "(kicad_sch (version 20250114) (generator \"eeschema\") \
+             (sheet (property\n\t\"Sheetfile\"\n\t\"{doubled}\" (at 0 0 0))) \
+             (sheet (property \"Sheetfile\" \"sub/a.kicad_sch\" (at 0 0 0))))"
+        );
+        let root = project.path().join("top.kicad_sch");
+        std::fs::write(&root, spread).unwrap();
+        let snapshot = take_snapshot(&root, out.path()).unwrap();
+        let copied_root = std::fs::read_to_string(&snapshot.root_sheet).unwrap();
+        assert!(!copied_root.contains(&doubled), "{copied_root}");
+        assert!(copied_root.contains("\"sub/a.kicad_sch\""), "{copied_root}");
+    }
+
+    /// The check after the copy refuses a copied sheet that still names a
+    /// project sheet by its absolute path.
+    #[test]
+    fn a_reference_left_pointing_at_the_project_is_found() {
+        let destinations = std::collections::BTreeMap::from([(
+            PathBuf::from("/p/sub/a.kicad_sch"),
+            PathBuf::from("/copy/sub/a.kicad_sch"),
+        )]);
+        let variables = std::collections::HashMap::new();
+        let text = "(property \"Sheetfile\" \"/p/sub/a.kicad_sch\")";
+        assert_eq!(
+            absolute_references(text, &variables),
+            vec![PathBuf::from("/p/sub/a.kicad_sch")]
+        );
+        let redirected = redirect_sheet_files(text, &variables, &destinations);
+        assert!(absolute_references(&redirected, &variables)
+            .iter()
+            .all(|path| !destinations.contains_key(path)));
     }
 
     #[test]
@@ -617,8 +737,14 @@ mod tests {
         let link = base.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let out = tempfile::tempdir().unwrap();
-        take_snapshot(&link.join("top.kicad_sch"), out.path()).unwrap();
-        assert!(out.path().join("sub/ext.kicad_sch").is_file());
+        let snapshot = take_snapshot(&link.join("top.kicad_sch"), out.path()).unwrap();
+        // The sheet named by the resolved path is copied too, so the copy
+        // keeps both spellings' folders below their common folder.
+        let copied_dir = snapshot.root_sheet.parent().unwrap();
+        assert!(copied_dir.join("sub/ext.kicad_sch").is_file());
+        let copied_root = std::fs::read_to_string(&snapshot.root_sheet).unwrap();
+        let named_text = escape(&named.to_string_lossy());
+        assert!(!copied_root.contains(&named_text), "{copied_root}");
     }
 
     /// pic_programmer with its sub-sheet named by an absolute path: the

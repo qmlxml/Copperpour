@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::cli;
 use super::sch_connectivity::net_graph_for;
-use crate::sheet_copy::{copy_hierarchy, sheet_hierarchy, SheetHierarchy};
+use crate::sheet_copy::{copy_hierarchy, sheet_hierarchy, SheetHierarchy, WALK_TIMEOUT};
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
@@ -821,11 +821,6 @@ async fn hierarchy_netlist_summary(
     Ok(CallToolResult::json(&summary))
 }
 
-/// Limit for reading and copying the sheets, before kicad-cli starts. A
-/// read from a network share whose server stopped answering can block
-/// without end; the thread stays blocked, but the call is answered.
-const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
 /// Sheet file names on only one side of: the sheets kicad-cli lists in the
 /// netlist's `(design (sheet … (title_block (source "<file name>"))))`, and
 /// the sheets the walk met. kicad-cli records only the file name, without
@@ -1583,7 +1578,9 @@ mod netlist_summary_tests {
         let mut text = String::from("(kicad_sch (version 20250114) (generator \"eeschema\")\n");
         for (index, file) in files.iter().enumerate() {
             text.push_str(&format!(
-                "  (sheet (property \"Sheetname\" \"S{index}\") (property \"Sheetfile\" \"{file}\"))\n"
+                "  (sheet (property \"Sheetname\" \"S{index}\") (property \"Sheetfile\" \"{}\"))\n",
+                // KiCad writes sheet file names with forward slashes.
+                file.replace('\\', "/")
             ));
         }
         text.push_str(")\n");

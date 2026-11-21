@@ -881,11 +881,7 @@ pub(crate) mod test_support {
             .await
             .is_err());
         let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let gone = || {
-            !Path::new(&format!("/proc/{}", pid.trim())).exists()
-                || std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-                    .is_ok_and(|stat| stat.split_whitespace().nth(2) == Some("Z"))
-        };
+        let gone = || process_is_gone(pid.trim());
         for _ in 0..50 {
             if gone() {
                 break;
@@ -977,6 +973,23 @@ pub(crate) mod test_support {
         call: impl std::future::Future<Output = T>,
     ) -> T {
         CLI_LIMIT.scope(limit, call).await
+    }
+
+    /// Whether process `pid` has ended: its `/proc` entry is gone, or no
+    /// longer readable (seen while a killed process is torn down; the folder
+    /// can outlast its `stat` file by more than a second under load), or it
+    /// is a zombie or dead.
+    #[cfg(target_os = "linux")]
+    fn process_is_gone(pid: &str) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => matches!(
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next()),
+                Some("Z" | "X")
+            ),
+        }
     }
 
     /// A fake kicad-cli that records its process id in `pid_file` and sleeps.
@@ -1081,11 +1094,7 @@ wait
         assert_eq!(timed_out.process, TimedOutProcess::Stopped, "{error:#}");
         let pid = std::fs::read_to_string(&pid_file).unwrap();
         // Reaped by init once killed; give it a moment.
-        let gone = || {
-            !Path::new(&format!("/proc/{}", pid.trim())).exists()
-                || std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-                    .is_ok_and(|stat| stat.split_whitespace().nth(2) == Some("Z"))
-        };
+        let gone = || process_is_gone(pid.trim());
         for _ in 0..50 {
             if gone() {
                 break;
