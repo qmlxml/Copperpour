@@ -50,6 +50,12 @@ Each entry names where it was found, what is wrong, and the condition that close
   2; items listed in the project's `drc_exclusions` vanish, since `--severity-exclusions` is not
   passed. Nothing in the response says so. Closing condition: the response lists the checks the
   project ignores and the count of excluded items, or a recorded decision.
+  Since the waiver step (`docs/development/2026-11-22-00-DRC_waived_unconnected_items.md`),
+  per-item exclusions are the only waiver of unconnected items that gives READY with nothing
+  reported, and the readiness fix text names them as the way to record a reviewed connection.
+  Measured in its review 3: with `--severity-exclusions` kicad-cli 10.0.8 reports excluded items with
+  `"excluded": true` and the user's comment, so the first run alone can report them, split out so
+  that existing counts do not change.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

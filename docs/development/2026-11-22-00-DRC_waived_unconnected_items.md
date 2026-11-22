@@ -154,3 +154,77 @@ The reviewer found nothing in these areas:
 - cancellation, which is the same as for the other private-copy callers;
 - Windows paths;
 - other panic paths.
+
+## Review 3 (intent and liveness) and fix pass 3
+
+The reviewer read the final behaviour of every tool for each waiver and for "error". The tools
+agree with each other and with the recorded decision, except for per-item exclusions, which this
+step deferred.
+
+Measured on kicad-cli 10.0.8:
+- **When kicad-cli reads the project file.** With strace on vme-wren, kicad-cli opens the project
+  file 0.72 s after it starts.
+- **The copy's other findings.** On a copy without the footprint library table, the
+  footprint-library checks differ (15 on ecc83 against 0; on video, 189 `lib_footprint_issues`
+  against 129 `lib_footprint_mismatch`). Every other kind matched.
+- **Exclusions.** With `--severity-exclusions` kicad-cli reports excluded items with
+  `"excluded": true` and the user's comment.
+
+Findings and fixes:
+1. **The second run is a copy, and the contract's rule for copies was not met or written down.**
+   There was no check on each call, and the first run still writes into the project.
+   - Fixed in two ways:
+     - Each call now compares the second run's other findings with the first run's, leaving out
+       the footprint-library checks, and leaves the category unchecked when they differ
+       (`comparable_findings`). That also catches a board or rules file saved between the runs.
+     - The copy is written into `docs/RELIABILITY_CONTRACT.md` as a third entry of the named
+       exception, saying what is copied, what is not, and why the second condition does not apply.
+   - This log's earlier sentence, that the second opinion's concern about copies "does not
+     apply", was wrong: fix pass 1 found the missing rules file. The comparison is the answer to
+     that concern.
+   - Test: `a_second_run_that_saw_something_else_is_not_used`, which failed with the comparison
+     switched off.
+2. **Per-item exclusions are now the only waiver that gives READY with nothing reported.** Not
+   changed in this step. The backlog entry on other ignored checks and exclusions now says so, with
+   the measured way to report them (`--severity-exclusions`).
+3. **The fix text named no way back to READY for a deliberate waiver.** Fixed: it names KiCad's
+   DRC exclusions, with a comment, as the way to record a connection as reviewed, and says that
+   this check does not report excluded items yet.
+4. **Fix pass 2 removed the read after the run, which reopened a window where a real count was
+   reported as a checked zero.** If the user saved "ignore" in the 0.7 s before kicad-cli read the
+   file, kicad-cli applied "ignore", and the code reported a checked 0.
+   - Fixed: the second run is made when either read says "ignore", which is right for all four
+     orderings.
+   - Test: `a_save_to_ignore_during_the_run_does_not_hide_items`, which failed with the read after
+     the run left out.
+5. **The tool description of `validate_for_manufacturing` did not mention NEEDS REVIEW.** It now
+   says when it is given.
+6. **The migration note and tool directory.**
+   - The warning-level sentence is next to NEEDS REVIEW.
+   - `check_specctra_candidate` is named.
+   - The comparison and the doubled run time are stated.
+   - The `apply_specctra_ses` and `check_specctra_candidate` rows name `unconnected_items_waiver`.
+7. **Stale test comments are corrected.** The live parity test's comment, which had ended up above
+   the new live test, is back above its own test.
+8. **Tests that assert an action is not taken** now name the state in which not acting would be
+   wrong.
+   - New test `a_waived_count_that_could_not_be_made_is_not_ready`: a failed second run gives NOT
+     READY.
+
+## As shipped, against the backlog item
+
+Planned: count unconnected items the project waives with a second DRC run, show them as a waiver
+(NEEDS REVIEW above zero, READY with a note at zero), and give warning-level unconnected items NEEDS
+REVIEW. Shipped as planned, with:
+- the custom rules file copied;
+- a per-call comparison of the two runs;
+- both reads of the project file deciding;
+- files opened once and checked through the handle.
+
+Not shipped, recorded in `docs/BACKLOG.md`: reporting excluded items, and other ignored checks.
+
+Commits:
+- `87aabd3a`: implementation;
+- `985f8ce9`: review 1;
+- `2795b7a3`: review 2;
+- this commit: review 3.

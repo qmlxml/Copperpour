@@ -1264,8 +1264,7 @@ wait
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    /// The severity is read before and after kicad-cli runs: here the
-    /// project says "ignore" when kicad-cli starts and "error" when it ends,
+    /// The project says "ignore" when kicad-cli starts and "error" when it ends,
     /// as if the user saved Board Setup during the run. kicad-cli applied
     /// "ignore" and reported none, so the count comes from the second run
     /// with the check at "error", shown as waived. A count straight from the
@@ -1341,7 +1340,7 @@ wait
             r#"{"board":{"design_settings":[]}}"#,
         ] {
             std::fs::write(&project, text).unwrap();
-            let error = forced_unconnected_items("unused", &board, &project, false)
+            let error = forced_drc("unused", &board, &project, false)
                 .await
                 .unwrap_err();
             assert!(
@@ -1386,9 +1385,69 @@ wait
             .is_some_and(|text| text.contains("kicad_dru")));
     }
 
+    /// The second run's other findings are compared with the first run's
+    /// on each call: here the board gains a violation between the runs (the
+    /// fake reports one only on the copy), so the copy did not see what the
+    /// project saw and its count is not used. Using it would be right only
+    /// when both runs agree, which every other second-run test covers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_run_that_saw_something_else_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            r#"case "$board" in */copperpour-drc-*) sed -i 's/"violations":\[\]/"violations":[{"type":"clearance","severity":"error","description":"x","items":[]}]/' "$out";; esac"#,
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert!(report.unconnected_items.is_none(), "{report:?}");
+        assert!(report
+            .unconnected_items_diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("differ")));
+    }
+
+    /// The project changes from "error" to "ignore" during the run. The read
+    /// after the run says "ignore", so the second run counts the items: if
+    /// kicad-cli read the file after the save, it applied "ignore" and its
+    /// empty list is not a checked zero. Here the fake applied "error" and
+    /// found one item, so the first run's list is kept as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_to_ignore_during_the_run_does_not_hide_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        std::fs::write(&project, ERROR).unwrap();
+        let ignore_file = dir.path().join("ignore.json");
+        std::fs::write(&ignore_file, IGNORE).unwrap();
+        // The fake reads the project, then the save lands, then it reports
+        // as if it had read "ignore": the case the read after the run is for.
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!(
+                "case \"$board\" in */copperpour-drc-*) ;; *) cp \"{}\" \"{}\"; \
+                 printf '%s' '{{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}}' > \"$out\";; esac",
+                ignore_file.display(),
+                project.display()
+            ),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(
+            report.unconnected_items.as_ref().map(Vec::len),
+            Some(1),
+            "{report:?}"
+        );
+        assert!(report.unconnected_items_waiver.is_some());
+    }
+
     /// When the project ignores the check and the second run fails, the
     /// category stays unchecked, never a zero: here the fake kicad-cli fails
-    /// on the private copy.
+    /// on the private copy. Leaving it unchecked would be wrong only with a
+    /// count from that run, which the other second-run tests have.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_second_run_leaves_the_category_unchecked() {
@@ -1449,7 +1508,8 @@ wait
     /// An empty list with a project file that cannot be parsed stays a count
     /// of 0: kicad-cli then used its default severities and ran the check
     /// (measured on kicad-cli 10.0.8 with a truncated file). Reporting it as
-    /// unchecked would be right only if a read said "ignore".
+    /// unchecked would be right only if a read before or after the run said
+    /// "ignore".
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_project_file_keeps_an_empty_count() {
@@ -1878,20 +1938,22 @@ async fn run_drc_with(
     let project_file = pcb.with_extension("kicad_pro");
     let before = unconnected_severity(&project_file).await;
     let (mut report, kicad_output) = run_drc_once(cli, pcb, refill_zones, on_private_copy).await?;
+    let after = unconnected_severity(&project_file).await;
     apply_parity_evidence(&mut report, &kicad_output, pcb);
     // An empty list from a check the project switched off is not a routed
     // board (step 2b review 3; the SES import had this, plain DRC did not).
-    // kicad-cli reads the project file when it starts, so the read made just
-    // before the run says whether it applied "ignore". A save during the run
-    // does not change what it applied: from "ignore" to "error" the second
-    // run below still counts the items; from "error" to "ignore" the empty
-    // list is a real zero, which a read after the run would have mislabelled
-    // (review 2 of the waiver step). A read that fails does not make the list
-    // unchecked: kicad-cli then used its default severities and ran the
-    // check (measured on 10.0.8 with a truncated file and with one it could
-    // not open). Only an empty list is affected: at "ignore" kicad-cli
-    // reports none.
-    let ignored = before == UnconnectedSeverity::Ignore;
+    // The project file is read just before and just after the run, and the
+    // second run below is made when either read says "ignore". kicad-cli
+    // reads the file about 0.7 s after it starts (strace on vme-wren, review
+    // 3 of the waiver step), so a save in that time can change what it
+    // applies. If it applied "error", the second run finds the same items,
+    // and the project does waive them by then; if it applied "ignore", the
+    // second run gives the real count. A read that fails does not make the
+    // list unchecked: kicad-cli then used its default severities and ran
+    // the check (measured on 10.0.8 with a truncated file and with one it
+    // could not open). Only an empty list is affected: at "ignore"
+    // kicad-cli reports none.
+    let ignored = before == UnconnectedSeverity::Ignore || after == UnconnectedSeverity::Ignore;
     if ignored && report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
         let ignore_text = format!(
             "{} sets the unconnected-items check to \"ignore\"",
@@ -1903,7 +1965,26 @@ async fn run_drc_with(
         // when zones are refilled: a zone-connection rule changes what the
         // refill connects (measured in review 1). Decided with the second
         // opinion; see docs/development/2026-11-22-00-DRC_waived_unconnected_items.md.
-        match forced_unconnected_items(cli, pcb, &project_file, refill_zones).await {
+        // Checked on each call, as the contract's rule for copies asks: the
+        // second run's other findings must equal the first run's, leaving
+        // out the footprint-library checks, which differ because the copy
+        // has no footprint library table. A difference means the copy did
+        // not see what the project sees (a board or rules file saved between
+        // the runs, or a setting the copy lacks), so its count is not used.
+        let forced = forced_drc(cli, pcb, &project_file, refill_zones)
+            .await
+            .and_then(|forced| {
+                if comparable_findings(&forced) != comparable_findings(&report) {
+                    anyhow::bail!(
+                        "its other findings differ from the first run's, so the copy did not \
+                         see what the project sees"
+                    );
+                }
+                forced
+                    .unconnected_items
+                    .context("the second run did not report unconnected items")
+            });
+        match forced {
             Ok(mut items) => {
                 for item in &mut items {
                     item.severity = "warning".to_string();
@@ -1984,17 +2065,17 @@ async fn run_drc_once(
     Ok((report, format!("{}\n{}", output.stderr, output.stdout)))
 }
 
-/// The unconnected items of `pcb` with the check at "error": DRC on a private
+/// The DRC report of `pcb` with the unconnected-items check at "error": DRC on a private
 /// copy of the board beside a copy of `project_file` with only that severity
 /// changed, and a copy of the board's `.kicad_dru` if there is one.
 /// kicad-cli is killed past its limit; nothing is written beside the user's
 /// board.
-async fn forced_unconnected_items(
+async fn forced_drc(
     cli: &str,
     pcb: &Path,
     project_file: &Path,
     refill_zones: bool,
-) -> Result<Vec<DrcViolation>> {
+) -> Result<DrcReport> {
     let bytes = read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES)
         .await?
         .with_context(|| format!("{} is gone", project_file.display()))?;
@@ -2036,9 +2117,24 @@ async fn forced_unconnected_items(
     )
     .await?;
     let (report, _) = run_drc_once(cli, &copy, refill_zones, true).await?;
-    report
-        .unconnected_items
-        .context("the second run did not report unconnected items")
+    Ok(report)
+}
+
+/// The count of each kind of DRC violation in `report`, leaving out the
+/// footprint-library checks (`lib_footprint_*`): a private copy without the
+/// project's footprint library table reports those differently (measured on
+/// ecc83 and video in review 3 of the waiver step), and nothing else.
+fn comparable_findings(report: &DrcReport) -> std::collections::BTreeMap<(String, String), usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for violation in &report.violations {
+        if violation.rule.starts_with("lib_footprint") {
+            continue;
+        }
+        *counts
+            .entry((violation.rule.clone(), violation.severity.clone()))
+            .or_insert(0) += 1;
+    }
+    counts
 }
 
 /// Open `path` for reading without blocking on a FIFO, and check through the
@@ -3826,14 +3922,6 @@ mod drc_parse_tests {
         );
     }
 
-    /// Live, against KiCad's own ecc83 demo: with its schematic beside the
-    /// board the parity test reports real `footprint_symbol_mismatch` items
-    /// (six on KiCad 10.0), and the same board copied alone reports the
-    /// category as unchecked, not zero.
-    ///
-    ///     KICAD_CLI=C:/KiCad/10.0/bin/kicad-cli.exe \
-    ///     KICAD_DEMOS=C:/KiCad/10.0/share/kicad/demos \
-    ///     cargo test -p copperpour-core --lib drc_parse_tests::live -- --ignored --nocapture
     /// The ecc83 demo with every track removed, so kicad-cli reports its
     /// unconnected items at "error". With the project set to "ignore", the
     /// runner reports the same count from its second run, as waived
@@ -3943,6 +4031,14 @@ mod drc_parse_tests {
         );
     }
 
+    /// Live, against KiCad's own ecc83 demo: with its schematic beside the
+    /// board the parity test reports real `footprint_symbol_mismatch` items
+    /// (six on KiCad 10.0), and the same board copied alone reports the
+    /// category as unchecked, not zero.
+    ///
+    ///     KICAD_CLI=C:/KiCad/10.0/bin/kicad-cli.exe \
+    ///     KICAD_DEMOS=C:/KiCad/10.0/share/kicad/demos \
+    ///     cargo test -p copperpour-core --lib drc_parse_tests::live -- --ignored --nocapture
     #[tokio::test]
     #[ignore = "needs a real kicad-cli and the bundled KiCad demos"]
     async fn live_parity_is_checked_when_the_schematic_is_beside_the_board() {

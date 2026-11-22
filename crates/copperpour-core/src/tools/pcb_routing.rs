@@ -3459,7 +3459,8 @@ mod specctra_drc_evidence_tests {
     /// kicad-cli whatever the routing, so the candidate's count comes from a
     /// second run with the check at "error", and an unrouted connection
     /// makes `routing_clean` false. Reporting it clean would be right only if
-    /// that run found none.
+    /// that run found none. `connectivity_diagnostic` stays null because the
+    /// count was made; it would be set if the second run failed.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_waived_connectivity_check_reports_the_real_count() {

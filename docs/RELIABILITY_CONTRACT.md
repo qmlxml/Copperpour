@@ -91,6 +91,16 @@ the same kind of project settings. A schematic baseline must also be rendered th
 Decided 2026-11-21 by the author and an independent second opinion in agreement
 (`docs/development/2026-11-21-04-kicad_prl_decision.md`).
 
+A third copy, added 2026-11-22: when a project sets the DRC unconnected-items check to "ignore",
+the DRC runner makes a second run on a private copy (`cli::forced_drc`), because no kicad-cli flag
+overrides "ignore" (measured). The copy holds the board, the project file with that one severity
+set to "error" (re-serialised), and the `.kicad_dru`; not the footprint library table, the
+schematic or the `.kicad_prl`. Only its unconnected list is used. Each call checks that its other
+findings, leaving out the footprint-library checks, equal the first run's, and reports the category
+as unchecked when they do not. The first run still runs on the project, so the second condition
+above does not apply: the copy adds a run rather than moving one
+(`docs/development/2026-11-22-00-DRC_waived_unconnected_items.md`).
+
 Review newly introduced suppression at boundaries: ignored persistence results,
 error-to-default conversions, discarded row errors, unchecked casts, and requested
 values presented as proof. These are review signals, not blanket bans on

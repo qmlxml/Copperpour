@@ -84,7 +84,10 @@ pub fn tools() -> Vec<ToolDef> {
              fab house. Runs KiCad's DRC and checks board outline, design rules, footprints, \
              and routing evidence. Returns NOT READY — never READY — if \
              DRC reports errors or could not be run, so a READY verdict always rests on \
-             evidence rather than on an absence of findings.",
+             evidence rather than on an absence of findings. Returns NEEDS REVIEW when \
+             unconnected items are present that DRC does not count as errors: at warning \
+             severity, or waived by the project's \"ignore\" setting, in which case they \
+             are counted by a second DRC run.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1573,9 +1576,11 @@ async fn handle_validate_for_manufacturing(
                 let (issue, fix) = match &report.unconnected_items_waiver {
                     Some(waiver) => (
                         format!("{waived} unconnected item(s), which the project waives: {waiver}"),
-                        "Confirm the unrouted connections are intended before ordering; to \
-                         check them as errors, set the project's unconnected-items severity \
-                         to error in Board Setup",
+                        "Confirm the unrouted connections are intended before ordering. To \
+                         record each one as reviewed, list it in KiCad's DRC exclusions with a \
+                         comment (excluded items are not reported by this check yet; \
+                         docs/BACKLOG.md); to check them as errors instead, set the project's \
+                         unconnected-items severity to error in Board Setup",
                     ),
                     None => (
                         format!(
@@ -3014,6 +3019,43 @@ mod readiness_evidence_tests {
                 "{severity}: {issues}"
             );
         }
+    }
+
+    /// When the project waives unconnected items and the second DRC run
+    /// fails, the count is unknown, so the verdict is NOT READY: not
+    /// blocking would be right only with a count, which the waived test
+    /// above has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_waived_count_that_could_not_be_made_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        // The fake fails on the private copy, so the second run fails.
+        let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
+            dir.path(),
+            r#"case "$board" in */copperpour-drc-*) exit 1;; esac"#,
+        );
+        let mut ctx = ctx_without_kicad_cli();
+        ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+        let result =
+            handle_validate_for_manufacturing(&json!({ "board": board.to_str().unwrap() }), &ctx)
+                .await
+                .unwrap();
+        let body: serde_json::Value = match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(body["verdict"], "NOT READY", "{body}");
+        assert!(body["issues"].to_string().contains("not checked"), "{body}");
     }
 
     /// A board that passes every check this tool performs itself.
