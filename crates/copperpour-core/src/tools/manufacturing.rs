@@ -1719,7 +1719,8 @@ async fn handle_validate_for_manufacturing(
                 // is KiCad's per-finding record of a decision (keyed by the
                 // finding's items, so a later finding stays open, unlike a
                 // project-wide "ignore"), so it does not change the verdict,
-                // except for shorts (above). No excluded finding is hidden:
+                // except for the circuit checks (above). No excluded finding
+                // is hidden:
                 // the summary sentence counts them and their errors, the
                 // groups count every rule and severity, up to 20 are listed,
                 // and run_drc with a larger limit lists all (decided
@@ -1817,9 +1818,31 @@ fn excluded_sentence(drc_summary: &serde_json::Value) -> String {
     } else {
         String::new()
     };
+    // Excluded findings of the circuit checks do change the verdict (an
+    // issue names them), so the sentence says how many, from the groups,
+    // which are never cut.
+    let circuit: u64 = excluded["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|group| {
+            group["rule"]
+                .as_str()
+                .is_some_and(|rule| CIRCUIT_CHECKS.contains(&rule))
+        })
+        .filter_map(|group| group["count"].as_u64())
+        .sum();
+    let effect = if circuit == 0 {
+        "do not change the verdict".to_string()
+    } else {
+        format!(
+            "do not change the verdict, except {circuit} that mean connections differ from the \
+             schematic (see issues)"
+        )
+    };
     format!(
-        " {count} DRC finding(s), {errors} of them errors, are excluded by the project and do \
-         not change the verdict; see drc.excluded_items.{rest}"
+        " {count} DRC finding(s), {errors} of them errors, are excluded by the project and \
+         {effect}; see drc.excluded_items.{rest}"
     )
 }
 
@@ -3312,9 +3335,9 @@ mod readiness_evidence_tests {
         assert_eq!(body["drc"]["excluded_items"]["shown"], 20);
     }
 
-    /// An excluded short gives NEEDS REVIEW: the one category where an
-    /// exclusion changes the verdict, because a short builds a different
-    /// circuit and no fabricator checks it. READY would be right only for a
+    /// An excluded short gives NEEDS REVIEW: one of the five circuit checks
+    /// where an exclusion changes the verdict, because a short builds a
+    /// different circuit and no fabricator checks it. READY would be right only for a
     /// short made with a net tie, which DRC does not report.
     #[cfg(unix)]
     #[tokio::test]
@@ -3375,6 +3398,14 @@ mod readiness_evidence_tests {
                 .await;
                 assert_eq!(body["verdict"], "NEEDS REVIEW", "{rule} {extra}: {body}");
                 assert!(body["issues"].to_string().contains(rule), "{body}");
+                // The summary does not say the exclusion leaves the verdict alone.
+                if !extra.is_empty() {
+                    let summary = body["summary"].as_str().unwrap();
+                    assert!(
+                        summary.contains("except 1 that mean connections"),
+                        "{summary}"
+                    );
+                }
             }
         }
     }

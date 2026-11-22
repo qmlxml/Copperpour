@@ -4,9 +4,12 @@ kicad-cli reports nothing for a DRC check whose severity is "ignore", so a zero 
 checked. Every DRC response (`run_drc`, `get_drc_violations`, `validate_for_manufacturing`,
 `run_design_review`, `apply_specctra_ses`, `check_specctra_candidate`) now gives `ignored_checks`:
 the checks kicad-cli skipped, each with `key` and `description`, as kicad-cli lists them. The list
-includes checks KiCad 10 ignores by default (`track_not_centered_on_via`,
-`tuning_profile_track_geometries`), not only those the project sets. When kicad-cli's report has no
-such list, the checks the project file sets to "ignore" are given instead; `null` when that file
+includes checks KiCad 10 ignores by default when the project sets nothing for them (five on
+kicad-cli 10.0.8: `missing_courtyard`, `track_not_centered_on_via`,
+`tuning_profile_track_geometries`, `footprint_filters_mismatch`, `footprint_type_mismatch`), not only
+those the project sets. When kicad-cli's report has no such list, or its list has an entry without a
+key, the checks the project file sets to "ignore" and those five defaults are given instead; `null`
+when that file
 cannot be read either. `unconnected_items` stays listed when a second DRC run counted those items.
 The report file written to `output` carries the list as `ignored_checks`, and leaves the key out
 when it is `null`.

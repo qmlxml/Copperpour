@@ -322,7 +322,8 @@ pub struct DrcReport {
     /// the checks the project sets to "ignore" and those KiCad ignores by
     /// default, so a zero in a skipped check is not read as checked. It is
     /// the first run's list: `unconnected_items` stays in it when a second
-    /// run counted those items. Entries without a string `key` are dropped.
+    /// run counted those items. Repeated keys are listed once; a list with an
+    /// entry that has no string `key` is replaced by the fallback.
     /// When the report has no list, the runner fills it from the project
     /// file; `None` when that cannot be read either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1821,6 +1822,53 @@ wait
         assert!(without.ignored_checks.is_none());
     }
 
+    /// The fallback for a report without a list of skipped checks: KiCad's
+    /// default ignores are added, and a non-string severity, which kicad-cli
+    /// applies only in part, makes the list unknown rather than wrong.
+    #[tokio::test]
+    async fn the_project_file_fallback_matches_kicad_defaults_or_says_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p.kicad_pro");
+        let keys = |checks: Option<Vec<IgnoredCheck>>| {
+            checks.map(|c| c.into_iter().map(|check| check.key).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            keys(project_ignored_checks(&project).await).map(|k| k.len()),
+            Some(5)
+        );
+        std::fs::write(
+            &project,
+            r#"{"board":{"design_settings":{"rule_severities":{"missing_courtyard":"error","net_conflict":"ignore"}}}}"#,
+        )
+        .unwrap();
+        let listed = keys(project_ignored_checks(&project).await).unwrap();
+        assert!(listed.contains(&"net_conflict".to_string()));
+        assert!(
+            !listed.contains(&"missing_courtyard".to_string()),
+            "{listed:?}"
+        );
+        assert_eq!(listed.len(), 5);
+        std::fs::write(
+            &project,
+            r#"{"board":{"design_settings":{"rule_severities":{"shorting_items":null}}}}"#,
+        )
+        .unwrap();
+        assert!(project_ignored_checks(&project).await.is_none());
+        // A report list with a malformed entry is not trusted; repeats are merged.
+        let raw = serde_json::json!({"violations": [], "ignored_checks": [{"description": "x"}]});
+        assert!(parse_drc_report(&raw).unwrap().ignored_checks.is_none());
+        let raw =
+            serde_json::json!({"violations": [], "ignored_checks": [{"key": "a"}, {"key": "a"}]});
+        assert_eq!(
+            parse_drc_report(&raw)
+                .unwrap()
+                .ignored_checks
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     /// Excluded findings come marked `"excluded": true` with the user's
     /// comment (kicad-cli 10.0.8 with `--severity-exclusions`); they are kept
     /// out of every other list, so those counts are the open findings, and
@@ -2629,35 +2677,71 @@ async fn unconnected_severity(project_file: &Path) -> UnconnectedSeverity {
     }
 }
 
-/// The checks `project_file` sets to "ignore", for a kicad-cli report that
-/// does not list the checks it skipped. No project file gives an empty list:
-/// kicad-cli then uses KiCad's defaults, which ignore only
-/// `track_not_centered_on_via` and `tuning_profile_track_geometries`
-/// (measured on 10.0.8), neither of which changes the circuit. `None` when
-/// the file cannot be read or parsed, so the caller can say the list is
-/// unknown.
+/// The checks KiCad 10.0.8 ignores when the project file sets nothing for
+/// them: measured with `rule_severities` empty, absent, or not an object
+/// (review 2 of the ignored-checks step). None is a circuit check.
+const KICAD_DEFAULT_IGNORES: [&str; 5] = [
+    "missing_courtyard",
+    "track_not_centered_on_via",
+    "tuning_profile_track_geometries",
+    "footprint_filters_mismatch",
+    "footprint_type_mismatch",
+];
+
+/// The most entries a fallback list may hold; KiCad 10.0.8 has 58 checks.
+const MAX_IGNORED_CHECKS: usize = 200;
+
+/// The checks `project_file` sets to "ignore", plus KiCad's default ignores
+/// it sets nothing for, for a kicad-cli report that does not list the checks
+/// it skipped. This is never reached with kicad-cli 10.0.8, which always
+/// writes the list. `None`, so the caller says the list is not known, when:
+/// - the file cannot be read or parsed;
+/// - a value in `rule_severities` is not a string: kicad-cli then applies the
+///   file's values only to the checks before that key in its own order
+///   (measured), which this function cannot reproduce;
+/// - there are more than [`MAX_IGNORED_CHECKS`] entries.
+///
+/// No project file gives the default ignores. The file is read once, after
+/// the run, so a save during the run can make the list disagree with what
+/// kicad-cli applied.
 async fn project_ignored_checks(project_file: &Path) -> Option<Vec<IgnoredCheck>> {
-    match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
-        Ok(None) => Some(Vec::new()),
-        Err(_) => None,
+    let default_ignore = |key: &str| IgnoredCheck {
+        key: key.to_string(),
+        description: "ignored by KiCad's default severity (kicad-cli's report did not list the \
+                      checks it skipped)"
+            .to_string(),
+    };
+    let severities = match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
+        Ok(None) => serde_json::Map::new(),
+        Err(_) => return None,
         Ok(Some(bytes)) => {
             let project = parse_project_json(&bytes).ok()?;
-            let severities = project["board"]["design_settings"]["rule_severities"].as_object();
-            Some(
-                severities
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, severity)| severity.as_str() == Some("ignore"))
-                    .map(|(key, _)| IgnoredCheck {
-                        key: key.clone(),
-                        description: "set to \"ignore\" in the project file (kicad-cli's report \
-                                      did not list the checks it skipped)"
-                            .to_string(),
-                    })
-                    .collect(),
-            )
+            project["board"]["design_settings"]["rule_severities"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
         }
+    };
+    if severities.values().any(|severity| !severity.is_string()) {
+        return None;
     }
+    let mut checks: Vec<IgnoredCheck> = KICAD_DEFAULT_IGNORES
+        .iter()
+        .filter(|key| !severities.contains_key(**key))
+        .map(|key| default_ignore(key))
+        .collect();
+    checks.extend(
+        severities
+            .iter()
+            .filter(|(_, severity)| severity.as_str() == Some("ignore"))
+            .map(|(key, _)| IgnoredCheck {
+                key: key.clone(),
+                description: "set to \"ignore\" in the project file (kicad-cli's report did not \
+                              list the checks it skipped)"
+                    .to_string(),
+            }),
+    );
+    (checks.len() <= MAX_IGNORED_CHECKS).then_some(checks)
 }
 
 /// A project file parsed as kicad-cli 10.0.8 reads it: a leading UTF-8
@@ -2912,18 +2996,22 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
         unconnected_items_diagnostic: None,
         unconnected_items_waiver: None,
         excluded,
+        // A list with an entry that has no string key is not trusted as
+        // the whole list: `None`, so the runner falls back to the project
+        // file. Repeated keys are listed once.
         ignored_checks: raw.get("ignored_checks").and_then(|checks| {
-            checks.as_array().map(|checks| {
-                checks
-                    .iter()
-                    .filter_map(|check| {
-                        Some(IgnoredCheck {
-                            key: check["key"].as_str()?.to_string(),
-                            description: check["description"].as_str().unwrap_or("").to_string(),
-                        })
-                    })
-                    .collect()
-            })
+            let mut seen = std::collections::BTreeSet::new();
+            let mut list = Vec::new();
+            for check in checks.as_array()? {
+                let key = check["key"].as_str()?;
+                if seen.insert(key.to_string()) {
+                    list.push(IgnoredCheck {
+                        key: key.to_string(),
+                        description: check["description"].as_str().unwrap_or("").to_string(),
+                    });
+                }
+            }
+            Some(list)
         }),
     })
 }

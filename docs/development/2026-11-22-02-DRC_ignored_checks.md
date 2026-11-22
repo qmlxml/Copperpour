@@ -21,7 +21,8 @@ step (`2026-11-22-00`).
   `pth_inside_courtyard`, `npth_inside_courtyard`, `footprint_filters_mismatch`,
   `footprint_type_mismatch`), and two that KiCad ignores by default and the project file does not
   name (`track_not_centered_on_via`, `tuning_profile_track_geometries`). So the report, not the
-  project file, is the complete source.
+  project file, is the complete source. (KiCad's defaults ignore five checks, not two: cm5_minima's
+  project names the other three itself; review 2.)
 - **ecc83 with every parity check and `unconnected_items` set to "ignore".** The list names all
   of them, `unconnected_items` included, and `schematic_parity` reads 0.
 
@@ -107,7 +108,8 @@ Findings and fixes:
 2. **A report without `ignored_checks` gave READY, even for a project that ignores shorts.**
    - Fixed: the runner fills the list from the project file's "ignore" settings
      (`cli::project_ignored_checks`). No project file gives an empty list, since KiCad's defaults
-     ignore only two checks, neither of which changes the circuit.
+     ignore only two checks, neither of which changes the circuit. (Wrong: they ignore five, and
+     fix pass 2 adds them to the fallback list.)
    - When the file cannot be read, the list stays `None`, and readiness gives NEEDS REVIEW saying
      the skipped checks are not known.
    - Test: `unknown_ignored_checks_need_review`, with an unreadable and with a readable project
@@ -129,3 +131,43 @@ Readiness at the end of this pass, for findings of the five checks:
 | Excluded | NEEDS REVIEW |
 | Check set to "ignore" | NEEDS REVIEW |
 | Skipped checks not known | NEEDS REVIEW |
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer measured on kicad-cli 10.0.8. None of the findings changes a verdict for a real
+project: the fallback is never reached on 10.0.8, which always writes the list.
+
+1. **The summary sentence contradicted the verdict.**
+   - It said excluded findings "do not change the verdict" beside a NEEDS REVIEW caused by an
+     excluded circuit finding.
+   - Fixed: the sentence gives the number of excluded circuit findings, taken from the groups,
+     which are never cut, and says those do change the verdict. The comments that said "only
+     shorts" are corrected.
+   - The loop test asserts the sentence for every excluded circuit finding. It failed with the
+     exception removed from the sentence.
+2. **The fallback did not apply severities as kicad-cli does.**
+   - Measured: one non-string value in `rule_severities` makes kicad-cli apply the file's values
+     only to the checks before that key in its own order, and give the rest their defaults.
+   - The fallback could therefore name checks that had run, so it could only over-report.
+   - Fixed: a non-string value makes the list unknown (`None`), and readiness then says so.
+3. **KiCad's defaults ignore five checks, not two.**
+   - Measured with `rule_severities` empty, absent, or not an object: `missing_courtyard`,
+     `track_not_centered_on_via`, `tuning_profile_track_geometries`, `footprint_filters_mismatch`
+     and `footprint_type_mismatch`.
+   - Fixed: the fallback adds the defaults the project file sets nothing for
+     (`KICAD_DEFAULT_IGNORES`), and the documents are corrected. None of the five is a circuit
+     check.
+   - Test: `the_project_file_fallback_matches_kicad_defaults_or_says_unknown`. It failed with the
+     non-string check removed.
+4. **The design review and the SES evidence do not use the new rules.**
+   - An ignored circuit check gives LOOKS GOOD in the design review, while readiness gives NEEDS
+     REVIEW for the same board.
+   - Left for review 3, which asks whether the intent is right for those tools.
+5. **Size and repeats.**
+   - Fixed: repeated keys are listed once.
+   - The fallback list is capped at 200 entries (KiCad 10.0.8 has 58 checks). Beyond the cap it is
+     unknown.
+6. **A report list whose entries all lacked a key read as "nothing skipped".** Fixed: a list with
+   any entry without a string key is replaced by the fallback.
+7. **The fallback reads the project file once, after the run.** Recorded in its comment as a
+   known limit; it is not reached on 10.0.8.
