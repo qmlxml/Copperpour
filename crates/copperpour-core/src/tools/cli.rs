@@ -263,8 +263,10 @@ pub struct DrcViolation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcReport {
     pub violations: Vec<DrcViolation>,
-    /// `None` means this kicad-cli did not report the category at all, which
-    /// is not the same as "there are none" and must not be rendered as zero.
+    /// `None` means this kicad-cli did not report the category at all, or the
+    /// board's project sets the check to "ignore" (`unconnected_items_diagnostic`
+    /// says so). Neither is the same as "there are none", and neither may be
+    /// rendered as zero.
     pub unconnected_items: Option<Vec<DrcViolation>>,
     /// `None` also when the parity test could not compare anything: kicad-cli
     /// writes an *empty* array when no schematic exists beside the board,
@@ -1181,6 +1183,7 @@ wait
             format!("\u{feff}{IGNORE}"),
             format!("// written by a script\n{IGNORE}\n// end"),
             IGNORE.replace("\"ignore\"", "\"ignore\" // switched off\n"),
+            format!("/* written by a script */ {IGNORE}"),
         ] {
             std::fs::write(&project, &text).unwrap();
             assert_eq!(
@@ -1264,6 +1267,39 @@ wait
         // Control: "error" before and after gives the count.
         let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
         assert_eq!(report.unconnected_items.map(|items| items.len()), Some(0));
+    }
+
+    /// A list kicad-cli reported with items is kept whatever the project
+    /// file says when it is read: the items are findings kicad-cli made.
+    /// Discarding them would be wrong in every state; at "ignore" kicad-cli
+    /// reports none, so items mean the file changed after kicad-cli read it.
+    /// A project file that cannot be parsed leaves the count too, since
+    /// kicad-cli then used its defaults and ran the check.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reported_unconnected_items_are_kept_whatever_the_file_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        let item = r#"{"type":"unconnected_items","severity":"error","description":"Missing connection between items","items":[]}"#;
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+                 shift\n    printf '%s' '{{\"violations\":[],\"unconnected_items\":[{item}],\"schematic_parity\":[]}}' > \"$1\"\n  \
+                 fi\n  shift\ndone\nexit 0\n"
+            ),
+            "",
+        );
+        std::fs::write(&project, IGNORE).unwrap();
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(1));
+        assert!(report.unconnected_items_diagnostic.is_none());
+        std::fs::write(&project, "{ truncated").unwrap();
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(1));
     }
 
     /// kicad-cli takes its arguments as text. A board path that is not
@@ -1691,9 +1727,11 @@ async fn run_drc_with(
     apply_parity_evidence(&mut report, &kicad_output, pcb);
     // An empty list from a check the project switched off is not a routed
     // board (step 2b review 3; the SES import had this, plain DRC did not).
-    // The project file is read before and after the run: a save during the
-    // run, or a file this crate cannot parse while kicad-cli can, must not
-    // turn an unchecked category into a checked zero. Only an empty list is
+    // The project file is read before and after the run, so a save during
+    // the run cannot turn an unchecked category into a checked zero. A read
+    // that fails does not make the list unchecked: kicad-cli then used its
+    // default severities and ran the check (measured on 10.0.8 with a
+    // truncated file and with one it could not open). Only an empty list is
     // affected: at "ignore" kicad-cli reports none.
     let after = unconnected_severity(&project_file).await;
     if report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
@@ -1701,13 +1739,6 @@ async fn run_drc_with(
             (UnconnectedSeverity::Ignore, _) | (_, UnconnectedSeverity::Ignore) => Some(format!(
                 "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
                  whether or not the board is routed; connectivity was not checked",
-                project_file.display()
-            )),
-            (UnconnectedSeverity::Unreadable(why), _)
-            | (_, UnconnectedSeverity::Unreadable(why)) => Some(format!(
-                "{} could not be read ({why}), so whether it sets the unconnected-items check \
-                     to \"ignore\" is unknown; an empty list is not evidence that the board is \
-                     routed",
                 project_file.display()
             )),
             _ => None,
@@ -1790,8 +1821,8 @@ async fn unconnected_severity(project_file: &Path) -> UnconnectedSeverity {
 }
 
 /// A project file parsed as kicad-cli 10.0.8 reads it: a leading UTF-8
-/// byte-order mark is skipped, and `//` comments are allowed (both measured:
-/// kicad-cli applied the file's settings).
+/// byte-order mark is skipped, and `//` and `/* */` comments are allowed (all
+/// measured: kicad-cli applied the file's settings).
 fn parse_project_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -1800,7 +1831,7 @@ fn parse_project_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `text` with every `//` comment outside a JSON string removed.
+/// `text` with every `//` and `/* */` comment outside a JSON string removed.
 fn without_line_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -1821,6 +1852,16 @@ fn without_line_comments(text: &str) -> String {
                     break;
                 }
             }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut previous = ' ';
+            for next in chars.by_ref() {
+                if previous == '*' && next == '/' {
+                    break;
+                }
+                previous = next;
+            }
+            out.push(' ');
         } else {
             if c == '"' {
                 in_string = true;
@@ -1829,17 +1870,6 @@ fn without_line_comments(text: &str) -> String {
         }
     }
     out
-}
-
-/// Whether a `.kicad_pro` sets the unconnected-items check to "ignore", read
-/// as [`parse_project_json`] reads it. A file that cannot be read gives
-/// `false`.
-#[cfg(test)]
-pub(crate) fn ignores_unconnected_items(project: &[u8]) -> bool {
-    parse_project_json(project).is_ok_and(|project| {
-        project["board"]["design_settings"]["rule_severities"]["unconnected_items"].as_str()
-            == Some("ignore")
-    })
 }
 
 /// The `kicad-cli pcb drc` argument list. Split out so a test can pin what is

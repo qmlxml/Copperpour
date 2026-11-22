@@ -112,3 +112,62 @@ The reviewer found nothing in these areas:
 - kicad-cli writing the project file, which it does not;
 - the cost of the check;
 - the new fake-kicad-cli test leaving processes behind.
+
+## Review 3 (intent and liveness), decision and fix pass 3
+
+The reviewer measured on kicad-cli 10.0.8, on copies of the ecc83 demo, and read KiCad master's
+source (not 10.0.8).
+
+Measured:
+- **Per-item exclusions work on unconnected items.** Excluding one of two items gave a count of 1,
+  and 2 again with `--severity-exclusions`.
+- **An unreadable project file still means the check ran.** When kicad-cli cannot parse or open
+  the project file, it uses its default severities and runs the check. A truncated file and one
+  with mode 000 both gave 2 unconnected items; it printed nothing about the failure.
+- **Block comments.** kicad-cli accepts `/* */` comments as well as `//`.
+- **No override flag.** No kicad-cli flag overrides an "ignore" at run time.
+
+Findings and fixes:
+1. **The policy treats the visible waiver hardest (F1, F2).** "ignore" now blocks readiness
+   permanently, while "warning" and per-item exclusions pass READY with nothing reported.
+   - Decided, with an independent second opinion in agreement, to report the real count from a
+     second DRC run with the severity forced to "error", shown as a waiver. That needs its own
+     step; it is recorded in `docs/BACKLOG.md` with the points to settle, replacing the earlier
+     entry on warning-level unconnected items.
+   - The other-checks-and-exclusions entry stays.
+2. **An unreadable project file was treated as unchecked (F3), although kicad-cli then ran the
+   check with its defaults.** Fixed: only a read that says "ignore", before or after the run,
+   makes the list unchecked. A failed read leaves the count.
+3. **The parser did not accept `/* */` comments (F5).** Fixed, and added to the test.
+4. **The SES candidate check replaced any runner reason with a fixed "ignore" sentence (F6).**
+   Fixed: it keeps the runner's text, with the copy's project path replaced by the source's.
+5. **Documentation (F4).**
+   - The `unconnected_items` field comment now names the "ignore" case.
+   - The indentation in `pcb_export.rs` is corrected.
+   - After fix 2, only "ignore" makes the list unchecked, so the migration note and the
+     tool-directory rows are accurate as they stand.
+6. **Rule A (F7).**
+   - New test `reported_unconnected_items_are_kept_whatever_the_file_says`. A reported item is kept
+     with the project at "ignore" and with a truncated project file; the test says why discarding
+     would be wrong.
+   - The test-only `ignores_unconnected_items` and its test, which pinned "unreadable means not
+     ignored" without a reason, are removed.
+
+## As shipped, against the backlog item
+
+Planned: "the same handling in `run_drc`". Shipped:
+- **One handling in the shared DRC runner**, for every DRC caller.
+- **Robust against:**
+  - project files kicad-cli accepts (byte-order mark, comments);
+  - saves during the run;
+  - devices in place of the project file.
+- **The SES import's candidate check** uses the same handling.
+
+The waiver policy, to show the real count instead of blocking, is decided and recorded in
+`docs/BACKLOG.md` as the next step.
+
+Commits:
+- `5edae3db`: implementation;
+- `7d19793c`: review 1;
+- `2461a861`: review 2;
+- this commit: review 3.

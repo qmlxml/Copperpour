@@ -37,11 +37,26 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **~~Plain `run_drc` reports zero unconnected items without saying that the project set the check to
   "ignore".~~ Fixed 2026-11-21** (`docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`):
   the shared DRC runner reports the category as unchecked with a diagnostic, for every DRC caller.
-- **Warning-level unconnected items do not block `validate_for_manufacturing`** (review 1 of
-  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8):
-  only error-level DRC findings become issues, so a board with three unrouted connections and the
-  unconnected-items severity at "warning" is READY. Closing condition: unconnected items block
-  readiness at any severity, or a recorded decision that a warning is the user's waiver.
+- **A project's DRC waivers should be shown, not hidden or blocking** (review 3 of
+  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8).
+  The same board with deliberately unrouted nets is NOT READY permanently when the project sets
+  unconnected items to "ignore", READY with no issue at "warning", and READY with nothing reported
+  when the items are listed in `drc_exclusions`. So a user who means to waive is pushed to the
+  waivers that pass silently.
+  - Decided 2026-11-21 by the author and an independent second opinion in agreement: when the
+    project ignores a check the readiness depends on, run a second DRC on a private copy with that
+    severity forced to "error". Then report the real count, flagged as waived by the project.
+    Readiness gives NEEDS REVIEW when it is above zero, and READY with a note at zero.
+    Warning-level unconnected items also give NEEDS REVIEW.
+  - A failed second run falls back to unchecked, never to READY.
+  - Points to settle in that step:
+    - which severities besides unconnected items the forced run raises;
+    - whether excluded items are counted (`--severity-exclusions`);
+    - a migration note, since NEEDS REVIEW gains its first producer.
+  - No kicad-cli flag overrides an "ignore" at run time (measured), so the copy is needed. It
+    differs from the project in severity values only.
+  - Closing condition: implemented with live tests on a board at "ignore", at "warning" and with
+    exclusions.
 - **Other DRC checks set to "ignore", or excluded items, give zeros that look checked** (same
   review, measured): with every parity check set to "ignore", `schematic_parity` reads 0 for a board
   whose schematic exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to

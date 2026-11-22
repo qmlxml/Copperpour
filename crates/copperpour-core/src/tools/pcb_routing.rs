@@ -1107,11 +1107,11 @@ async fn candidate_drc(
     let mut report = cli::run_drc_on_private_copy(cli_path, &copy, false).await?;
     // `run_drc_on_private_copy` sees the project file copied beside the
     // candidate; the message names the source project's file instead.
-    let connectivity_diagnostic = report.unconnected_items_diagnostic.take().map(|_| {
-        format!(
-            "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
-             whether or not the board is routed; connectivity was not checked",
-            source.with_extension("kicad_pro").display()
+    let copied_project = copy.with_extension("kicad_pro");
+    let connectivity_diagnostic = report.unconnected_items_diagnostic.take().map(|text| {
+        text.replace(
+            &*copied_project.to_string_lossy(),
+            &source.with_extension("kicad_pro").to_string_lossy(),
         )
     });
     if report.schematic_parity.is_none() {
@@ -3446,18 +3446,6 @@ mod specctra_drc_evidence_tests {
             .unwrap();
         assert_eq!(rules.applied, [project.join("fp-lib-table")]);
         assert!(rules.library_diagnostic.is_none());
-    }
-
-    #[test]
-    fn an_ignored_unconnected_check_is_recognised_in_the_project_file() {
-        let ignore =
-            br#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#;
-        let error =
-            br#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#;
-        assert!(cli::ignores_unconnected_items(ignore));
-        assert!(!cli::ignores_unconnected_items(error));
-        assert!(!cli::ignores_unconnected_items(b"{}"));
-        assert!(!cli::ignores_unconnected_items(b"not json"));
     }
 
     /// A project that ignores unconnected items gets an empty list from
