@@ -30,6 +30,20 @@ use tokio::task;
 pub fn tools() -> Vec<ToolDef> {
     vec![
         tool!(
+            "check_specctra_candidate",
+            "Run KiCad DRC on an existing apply_specctra_ses candidate .kicad_pcb with the source project's rules: the candidate is checked as a temporary copy beside the source project's .kicad_pro, .kicad_dru and fp-lib-table (with ${KIPRJMOD} expanded); neither file is modified. Use it when apply_specctra_ses reported drc_status not_run. Returns the same drc object as apply_specctra_ses. Pass created_item_ids from the apply_specctra_ses response to get import_clean and the introduced/preexisting split; without them those fields are null. candidate_sha256 lets the caller confirm the candidate is the file the import wrote. A board on which kicad-cli exceeds its 600 s limit will time out again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Source .kicad_pcb whose project rules apply (the board given to apply_specctra_ses)" },
+                    "candidate_output_path": { "type": "string", "description": "Candidate .kicad_pcb written by apply_specctra_ses" },
+                    "created_item_ids": { "type": "array", "items": { "type": "string" }, "description": "created_item_ids from the apply_specctra_ses response" }
+                },
+                "required": ["board", "candidate_output_path"]
+            }),
+            |args, ctx| async move { crate::tools::pcb_routing::handle_check_specctra_candidate(args, ctx).await }
+        ),
+        tool!(
             "run_drc",
             "Run the Design Rule Check on the PCB and return structured violation results, \
              with separate error and warning counts in the summary. Prefer this over \
@@ -45,12 +59,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "refill_zones": { "type": "boolean", "default": false, "description": "Refill before checking: persisted IPC fill with sync_live_board, analysis-only CLI fill otherwise." },
                     "severity": {
                         "type": "string",
-                        "description": "Minimum violation severity to include: 'error', 'warning' (default), 'info'",
+                        "description": "Minimum violation severity to include: 'error', 'warning' (default), 'info'. Applies to open violations; excluded_items lists every severity",
                         "default": "warning"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of violations to return",
+                        "description": "Maximum number of open violations to return, and separately of excluded findings to list in excluded_items",
                         "default": 50
                     }
                 },
@@ -314,7 +328,9 @@ async fn handle_run_drc(
             "zones_refilled": provenance.zones_refilled,
             "zone_refill_source": provenance.zone_refill_source,
             "design_rule_violations": report.violations.len(),
-            // Null, not zero, when this kicad-cli did not report the category:
+            // Null, not zero, when this kicad-cli did not report the category,
+            // or when the project sets the check to "ignore" and the second run
+            // that counts them failed:
             // "none found" and "never asked" are different answers.
             "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
             "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
@@ -323,6 +339,18 @@ async fn handle_run_drc(
             // beside the board — kicad-cli writes an empty array then, which
             // is not a checked zero (#516).
             "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
+            // Present only when unconnected items are null because the
+            // project set that check to "ignore" and the second run that
+            // counts them failed.
+            "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
+            // Present when the project waives unconnected items: the count
+            // comes from a second run with the check at "error".
+            "unconnected_items_waiver": report.unconnected_items_waiver,
+            // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
+            "ignored_checks": report.ignored_checks,
+            // Findings the project's DRC exclusions waive, with the user's comment:
+            // shown so a waiver is not hidden, and not counted above.
+            "excluded_items": report.excluded_summary(limit, args["output"].as_str()),
             "filtered_count": filtered.len(),
             "errors": errors,
             "warnings": warnings,

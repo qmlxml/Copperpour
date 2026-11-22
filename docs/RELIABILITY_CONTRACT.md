@@ -63,6 +63,45 @@ Pure documentation or mechanical changes need no invented runtime test matrix.
 - **Recovery:** distinguish refusal from uncertain persistence. Give the caller
   enough identity and applied-item information to avoid repeating successful work.
 
+### Named exception: kicad-cli on the user's project
+
+Tools that run kicad-cli on the user's files leave KiCad's own files in the project:
+- `<project>.kicad_prl`, KiCad's per-user view settings, is created when there is none. An existing
+  one written for another schema version, or holding a value kicad-cli does not accept, may be
+  rewritten.
+- A kicad-cli killed past its time limit leaves the project's lock file, `~<project>.kicad_pro.lck`,
+  which the error names (`cli::CliTimedOut`).
+
+The tools: `run_erc`, `export_schematic_svg`, `render_schematic_png`, `get_schematic_view`, the
+schematic baseline tools, `export_schematic_pdf`, `export_pdf`, `snapshot_project`,
+`generate_netlist`, `update_pcb_from_schematic`, `export_bom`, `run_drc` and the tools that run it,
+and the PCB PNG render.
+
+Two tools run kicad-cli on a private copy instead: the hierarchy netlist summary and the simulation.
+
+A tool moves onto a copy only when both of these hold:
+1. an exact check on each call shows that the copy gave the project's answer; both copying tools
+   compare kicad-cli's own list of loaded sheets with the copy;
+2. the copy removes a write into the project that the tool does not already make.
+
+`generate_netlist` writes a netlist into the project, and `update_pcb_from_schematic` writes the
+board. The others have no exact check. ERC on a copy was tried and reported differently from the
+project in each of three reviews (`docs/development/2026-11-21-02-ERC_on_a_copy.md`); DRC resolves
+the same kind of project settings. A schematic baseline must also be rendered the same way each time.
+Decided 2026-11-21 by the author and an independent second opinion in agreement
+(`docs/development/2026-11-21-04-kicad_prl_decision.md`).
+
+A third copy, added 2026-11-22: when a project sets the DRC unconnected-items check to "ignore",
+the DRC runner makes a second run on a private copy (`cli::forced_drc`), because no kicad-cli flag
+overrides "ignore" (measured). The copy holds the board, the project file with that one severity
+set to "error" (re-serialised), and the `.kicad_dru`; not the footprint library table, the
+schematic or the `.kicad_prl`. Only its unconnected items are used: the open ones, and those the
+project's DRC exclusions exclude (added the same day). Each call checks that its design-rule
+violations, open and excluded, leaving out the footprint-library checks, equal the first run's, and reports the category
+as unchecked when they do not. The first run still runs on the project, so the second condition
+above does not apply: the copy adds a run rather than moving one
+(`docs/development/2026-11-22-00-DRC_waived_unconnected_items.md`).
+
 Review newly introduced suppression at boundaries: ignored persistence results,
 error-to-default conversions, discarded row errors, unchecked casts, and requested
 values presented as proof. These are review signals, not blanket bans on
@@ -74,7 +113,7 @@ Do not claim all-or-nothing behavior when the backend cannot provide it.
 
 The shared `outcome` envelope is implemented for
 `add_schematic_component`, `annotate_schematic`, `batch_place_components`,
-`delete_zone`, and `run_design_review`.
+`delete_zone`, `run_design_review`, and `run_simulation`.
 That pilot is intentionally bounded. The following adjacent paths retain their
 existing response contracts until their focused issues are resolved. The
 machine-checked source of this baseline is
@@ -137,6 +176,6 @@ not model selection.
 - [Branch workflow](BRANCH_AND_PULL_REQUEST_WORKFLOW.md)
 
 The canonical source is `docs/RELIABILITY_CONTRACT.md`. The installer embeds these
-same bytes as the konnect skill's `references/reliability-contract.md`, so
+same bytes as the copperpour skill's `references/reliability-contract.md`, so
 installed guidance can read it offline. Repository links above refer to current
 maintainer policy, which may be newer than an installed release.

@@ -460,7 +460,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "refill_zones": { "type": "boolean", "default": false, "description": "Refill before checking: persisted IPC fill with sync_live_board, analysis-only CLI fill otherwise." },
                     "severity": {
                         "type": "string",
-                        "description": "Minimum severity to include: 'error', 'warning' (default), 'info'",
+                        "description": "Minimum severity to include: 'error', 'warning' (default), 'info'. Applies to open violations; excluded_items lists every severity",
                         "default": "warning"
                     }
                 },
@@ -1145,6 +1145,18 @@ async fn handle_get_drc_violations(
         "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
         "categories_not_reported": report.missing_categories(),
         "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
+        // Present only when unconnected items are null because the project
+        // set that check to "ignore" and the second run that counts them
+        // failed.
+        "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
+        // Present when the project waives unconnected items: the count
+        // comes from a second run with the check at "error".
+        "unconnected_items_waiver": report.unconnected_items_waiver,
+        // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
+        "ignored_checks": report.ignored_checks,
+        // Findings the project's DRC exclusions waive, with the user's comment:
+        // shown so a waiver is not hidden, and not counted above.
+        "excluded_items": report.excluded_summary(50, args["output"].as_str()),
         "filtered_count": filtered.len(),
         "severity_filter": severity_filter,
         "violations": filtered.iter().map(|v| json!({

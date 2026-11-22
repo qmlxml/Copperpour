@@ -23,7 +23,7 @@ use copperpour_sexp::{
     },
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -77,7 +77,9 @@ pub fn tools() -> Vec<ToolDef> {
             "audit_power_rails",
             "Check power rail integrity: missing bulk capacitance, no test points on power rails, \
              voltage regulator output caps missing. Defaults to one file; set schematic_scope \
-             to 'hierarchy' to audit every reachable sheet instance.",
+             to 'hierarchy' to audit every reachable sheet instance. There, a rail named by a \
+             power symbol or global label is one net across the design, so its capacitors and \
+             test points are counted on every sheet and it is reported once.",
             json!({
                 "type": "object",
                 "properties": {
@@ -426,9 +428,16 @@ async fn handle_audit_power_rails_file(
     let mut graph = net_graph_for(&tree, &wires, &labels);
 
     let mut findings = Vec::new();
+    // The rail each finding is about, and whether that rail is global, so a
+    // hierarchy-wide review can judge global rails on the whole design.
+    let mut finding_rails: Vec<&PowerRail> = Vec::new();
 
     // Find all power nets (from power symbols and labels)
-    let rails = power_rails(&mut graph, &labels);
+    let rails = power_rails(
+        &mut graph,
+        &labels,
+        &copperpour_sexp::schematic::local_power_symbol_uuids(&tree),
+    );
 
     // Check each power net for bulk capacitance
     let (cap_roots, bulk_cap_roots) = capacitor_nets(&mut graph, &placed);
@@ -449,6 +458,7 @@ async fn handle_audit_power_rails_file(
                 issue: format!("Power rail '{}' has no decoupling capacitors", net),
                 recommendation: format!("Add at least one 100nF ceramic cap on the '{}' rail", net),
             });
+            finding_rails.push(rail);
         } else if !bulk_cap_roots.contains(root) {
             findings.push(AuditFinding {
                 severity: "warning",
@@ -460,6 +470,7 @@ async fn handle_audit_power_rails_file(
                     net
                 ),
             });
+            finding_rails.push(rail);
         }
     }
 
@@ -480,18 +491,129 @@ async fn handle_audit_power_rails_file(
                 issue: format!("Power rail '{}' has no test point", net),
                 recommendation: format!("Add a test point on '{}' for debugging", net),
             });
+            finding_rails.push(rail);
         }
     }
+
+    let mut findings_json = serde_json::to_value(&findings)?;
+    for (finding, rail) in findings_json
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&finding_rails)
+    {
+        finding["rail"] = json!(rail.name);
+        finding["global_rail"] = json!(rail.global);
+    }
+    let rail_coverage: Vec<Value> = rails
+        .iter()
+        .filter(|rail| !rail.any_name_contains("GND") && !rail.any_name_contains("VSS"))
+        .map(|rail| {
+            json!({
+                "name": rail.name,
+                "global": rail.global,
+                "decoupled": cap_roots.contains(&rail.root),
+                "bulk": bulk_cap_roots.contains(&rail.root),
+                "test_point": test_point_roots.contains(&rail.root),
+            })
+        })
+        .collect();
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
             "audit": "power_rails",
             "power_nets": rails.iter().map(|rail| &rail.name).collect::<Vec<_>>(),
-            "findings": findings,
+            "rail_coverage": rail_coverage,
+            "findings": findings_json,
             "summary": format!("{} power rail issues found across {} rails.", findings.len(), rails.len())
         }))
         .unwrap(),
     ))
+}
+
+/// Judge global rails on the whole design instead of sheet by sheet.
+///
+/// A rail a power symbol or global label names is one net across every
+/// sheet, so whether it is decoupled, has bulk capacitance or a test point is
+/// a property of the design. Audited per sheet, a `+3V3` whose capacitors sit
+/// on the power sheet was reported undecoupled on every other sheet that
+/// uses it. `bodies` are the per-file `power_rails` results with their
+/// sources. Each global rail's per-sheet findings are replaced by at most one
+/// finding per check, judged on the pooled coverage; local rails keep their
+/// per-sheet findings. A single file has nothing to pool and is returned as is.
+fn pool_global_rail_findings(findings: Vec<Value>, bodies: &[(String, Value)]) -> Vec<Value> {
+    if bodies.len() < 2 {
+        return findings;
+    }
+    #[derive(Default)]
+    struct Pooled {
+        decoupled: bool,
+        bulk: bool,
+        test_point: bool,
+        sources: BTreeSet<String>,
+    }
+    let mut pooled: BTreeMap<String, Pooled> = BTreeMap::new();
+    for (source, body) in bodies {
+        for rail in body["rail_coverage"].as_array().into_iter().flatten() {
+            if rail["global"] != true {
+                continue;
+            }
+            let entry = pooled
+                .entry(rail["name"].as_str().unwrap_or_default().to_string())
+                .or_default();
+            entry.decoupled |= rail["decoupled"] == true;
+            entry.bulk |= rail["bulk"] == true;
+            entry.test_point |= rail["test_point"] == true;
+            entry.sources.insert(source.clone());
+        }
+    }
+
+    let mut kept: Vec<Value> = findings
+        .into_iter()
+        .filter(|finding| {
+            finding["global_rail"] != true
+                || !pooled.contains_key(finding["rail"].as_str().unwrap_or_default())
+        })
+        .collect();
+    for (name, rail) in &pooled {
+        let mut push = |severity: &str, issue: String, recommendation: String| {
+            kept.push(json!({
+                "severity": severity,
+                "category": "power",
+                "component": null,
+                "issue": issue,
+                "recommendation": recommendation,
+                "audit": "power_rails",
+                "rail": name,
+                "global_rail": true,
+                "source": rail.sources.iter().next(),
+                "sources": rail.sources,
+            }));
+        };
+        if !rail.decoupled {
+            push(
+                "error",
+                format!("Power rail '{name}' has no decoupling capacitors"),
+                format!("Add at least one 100nF ceramic cap on the '{name}' rail"),
+            );
+        } else if !rail.bulk {
+            push(
+                "warning",
+                format!("Power rail '{name}' has no bulk capacitance (>= 10uF)"),
+                format!(
+                    "Add a 10uF or larger electrolytic/ceramic cap on the '{name}' rail near the power source"
+                ),
+            );
+        }
+        if !rail.test_point {
+            push(
+                "info",
+                format!("Power rail '{name}' has no test point"),
+                format!("Add a test point on '{name}' for debugging"),
+            );
+        }
+    }
+    kept
 }
 
 // ─── Manufacturing audit ─────────────────────────────────────────────────────
@@ -939,6 +1061,7 @@ async fn handle_scoped_schematic_audit(
     let mut diagnostics = traversal.diagnostics;
     let mut sheet_results = Vec::new();
     let mut findings = Vec::new();
+    let mut rail_bodies = Vec::new();
     let mut symbol_instances = 0usize;
 
     for sheet in &traversal.auditable_instances {
@@ -985,6 +1108,9 @@ async fn handle_scoped_schematic_audit(
         decorate_file_audit_result(&mut body, sheet_symbol_instances);
         body["source"] = json!(sheet.path.display().to_string());
         body["sheet_instance_path"] = json!(sheet.instance_path);
+        if matches!(audit, StandaloneSchematicAudit::PowerRails) {
+            rail_bodies.push((sheet.path.display().to_string(), body.clone()));
+        }
         if let Some(sheet_findings) = body.get_mut("findings").and_then(Value::as_array_mut) {
             for finding in sheet_findings {
                 finding["source"] = json!(sheet.path.display().to_string());
@@ -993,6 +1119,9 @@ async fn handle_scoped_schematic_audit(
             }
         }
         sheet_results.push(body);
+    }
+    if matches!(audit, StandaloneSchematicAudit::PowerRails) {
+        findings = pool_global_rail_findings(findings, &rail_bodies);
     }
 
     let status = if sheet_results.is_empty() {
@@ -1095,6 +1224,7 @@ async fn handle_run_design_review(
         AuditAggregate::new("bom_health"),
     ];
 
+    let mut rail_bodies = Vec::new();
     for schematic_path in &traversal.schematic_files {
         let sheet_args = args_for_schematic(args, schematic_path);
 
@@ -1103,10 +1233,15 @@ async fn handle_run_design_review(
         let result = handle_audit_connections_file(&sheet_args, ctx).await;
         audits[1].record(schematic_path, result, &mut diagnostics);
         let result = handle_audit_power_rails_file(&sheet_args, ctx).await;
+        if let Some(body) = result.as_ref().ok().and_then(result_body) {
+            rail_bodies.push((schematic_path.display().to_string(), body));
+        }
         audits[2].record(schematic_path, result, &mut diagnostics);
         let result = handle_check_bom_health_file(&sheet_args, ctx).await;
         audits[3].record(schematic_path, result, &mut diagnostics);
     }
+    audits[2].findings =
+        pool_global_rail_findings(std::mem::take(&mut audits[2].findings), &rail_bodies);
 
     if schematic_coverage.symbol_instances == 0 {
         diagnostics.push(json!({
@@ -1174,19 +1309,7 @@ async fn handle_run_design_review(
         match cli::run_drc(&ctx.config.kicad_cli, &board_path, false).await {
             Ok(report) => {
                 for missing in report.missing_categories() {
-                    // Parity is null for one of two reasons, and the fix is
-                    // different: an older kicad-cli, or no schematic beside
-                    // the board for it to compare against (#516).
-                    let message = match (missing, &report.schematic_parity_diagnostic) {
-                        ("schematic_parity", Some(reason)) => format!(
-                            "schematic parity was not checked: {reason}; this review \
-                             cannot speak to whether the board matches its schematic"
-                        ),
-                        _ => format!(
-                            "kicad-cli did not report '{missing}', so this review \
-                             cannot speak to that class of problem"
-                        ),
-                    };
+                    let message = missing_drc_category_message(missing, &report);
                     diagnostics.push(json!({
                         "code": "drc_category_not_reported",
                         "source": board_path.display().to_string(),
@@ -1198,6 +1321,13 @@ async fn handle_run_design_review(
                     "design_rule_violations": report.violations.len(),
                     "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
                     "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
+                    // Where waived unconnected items come from: a second run
+                    // with the check the project ignores set to "error".
+                    "unconnected_items_waiver": report.unconnected_items_waiver,
+                    // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
+                    "ignored_checks": report.ignored_checks,
+                    // Findings the project's DRC exclusions waive.
+                    "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
                 }));
                 let mut drc = AuditAggregate::new("drc");
                 drc.requested += 1;
@@ -1212,6 +1342,19 @@ async fn handle_run_design_review(
                         "items": violation.items,
                     })
                 }));
+                // The same circuit-check issues the readiness check gives, so
+                // the two tools agree (an excluded or ignored circuit finding
+                // gave LOOKS GOOD here and NEEDS REVIEW there).
+                drc.findings
+                    .extend(report.circuit_issues().into_iter().map(|(issue, fix)| {
+                        json!({
+                            "severity": "warning",
+                            "category": "drc",
+                            "rule": "circuit_checks",
+                            "message": issue,
+                            "fix": fix,
+                        })
+                    }));
                 audits.push(drc);
             }
             Err(error) => diagnostics.push(json!({
@@ -1604,6 +1747,9 @@ struct PowerRail {
     /// symbol calls `GND` and a global label calls `RETURN` is still ground,
     /// even though the global label wins the name.
     names: BTreeSet<String>,
+    /// Named by a power symbol or a global label, so one net across every
+    /// sheet of the design rather than this sheet's alone.
+    global: bool,
 }
 
 impl PowerRail {
@@ -1626,17 +1772,31 @@ impl PowerRail {
 /// made every audit below report the name the capacitors did not resolve to as
 /// a rail with nothing on it. The name is [`NetGraph::name_of_root`]'s, so it is
 /// the one KiCad's netlister would print.
-fn power_rails(graph: &mut NetGraph, labels: &[Label]) -> Vec<PowerRail> {
+fn power_rails(
+    graph: &mut NetGraph,
+    labels: &[Label],
+    local_power: &std::collections::HashSet<String>,
+) -> Vec<PowerRail> {
     // Which nets are rails, and what each is known as, are separate questions,
     // asked in that order. Collecting names while deciding made the answer
     // depend on label order: a rail claimed by the `+3V3` symbol lost the `VCC`
     // label read before it.
     let mut rail_roots: BTreeSet<NetRoot> = BTreeSet::new();
-    for label in labels
-        .iter()
-        .filter(|label| label.kind == LabelKind::PowerSymbol || is_power_net_name(&label.net))
-    {
-        rail_roots.insert(graph.root_at(label.x, label.y));
+    let mut global_roots: BTreeSet<NetRoot> = BTreeSet::new();
+    for label in labels {
+        // A `(power local)` symbol names a net of its own sheet only.
+        let local = label
+            .uuid
+            .as_ref()
+            .is_some_and(|uuid| local_power.contains(uuid));
+        let global =
+            matches!(label.kind, LabelKind::PowerSymbol | LabelKind::GlobalLabel) && !local;
+        if global {
+            global_roots.insert(graph.root_at(label.x, label.y));
+        }
+        if label.kind == LabelKind::PowerSymbol || is_power_net_name(&label.net) {
+            rail_roots.insert(graph.root_at(label.x, label.y));
+        }
     }
     let mut rails: Vec<PowerRail> = rail_roots
         .into_iter()
@@ -1649,6 +1809,7 @@ fn power_rails(graph: &mut NetGraph, labels: &[Label]) -> Vec<PowerRail> {
                     .unwrap_or_default(),
                 root,
                 names,
+                global: global_roots.contains(&root),
             }
         })
         .collect();
@@ -1726,6 +1887,17 @@ fn find_design_rule_value(content: &str, rule_name: &str) -> Option<f64> {
     let after = &content[pos + pat.len()..];
     let end = after.find(')')?;
     after[..end].trim().parse().ok()
+}
+
+/// The JSON body of a successful audit result, or `None` for an error or a
+/// body that is not JSON (which `AuditAggregate::record` then reports).
+fn result_body(result: &CallToolResult) -> Option<Value> {
+    match result.content.first() {
+        Some(crate::mcp::protocol::ToolContent::Text { text }) if !result.is_error => {
+            serde_json::from_str(text).ok()
+        }
+        _ => None,
+    }
 }
 
 fn extract_findings(result: &CallToolResult) -> Result<Vec<Value>, String> {
@@ -2045,6 +2217,135 @@ mod review_completion_tests {
             assert_eq!(audit["sheet_results"].as_array().unwrap().len(), 3);
             assert!(audit["diagnostics"].as_array().unwrap().is_empty());
         }
+    }
+
+    /// A sheet that uses `+3V3` through a power symbol and carries no
+    /// capacitors of its own: an `MCU:U` supply pin on the rail.
+    const LOAD_SHEET: &str = r##"(kicad_sch
+  (version 20250610)
+  (generator "konnect")
+  (generator_version "10.0")
+  (uuid "55555555-5555-4555-8555-555555555555")
+  (paper "A4")
+  (lib_symbols
+    (symbol "power:+3V3"
+      (power)
+      (symbol "+3V3_0_1"
+        (pin power_in line (at 0 0 270) (length 0) (name "+3V3") (number "1"))
+      )
+    )
+    (symbol "MCU:U"
+      (symbol "U_1_1"
+        (pin power_in line (at 0 0 180) (length 2.54) (name "VCC") (number "1"))
+      )
+    )
+  )
+  (symbol
+    (lib_id "MCU:U")
+    (at 50 50 0)
+    (unit 1)
+    (uuid "66666666-6666-4666-8666-666666666661")
+    (property "Reference" "U2" (at 50 50 0))
+    (property "Value" "MCU" (at 50 50 0))
+  )
+  (symbol
+    (lib_id "power:+3V3")
+    (at 50 50 0)
+    (unit 1)
+    (uuid "66666666-6666-4666-8666-666666666662")
+    (property "Reference" "#PWR02" (at 50 50 0))
+    (property "Value" "+3V3" (at 50 50 0))
+  )
+)
+"##;
+
+    /// A root whose Power sheet decouples the global `+3V3` rail and whose Load
+    /// sheet only uses it.
+    fn power_and_load_hierarchy(tmp: &TempDir) -> PathBuf {
+        let root = tmp.path().join("root.kicad_sch");
+        let mut source = root_with_child("power.kicad_sch");
+        let insert_at = source.rfind(')').expect("blank schematic has a root close");
+        source.insert_str(
+            insert_at,
+            &format_hierarchical_sheet(HierarchicalSheetSpec {
+                name: "Load",
+                file: "load.kicad_sch",
+                x: 120.0,
+                y: 20.0,
+                width: 80.0,
+                height: 50.0,
+                project_name: "root",
+                parent_instance_path: "/11111111-1111-4111-8111-111111111111",
+                page: "3",
+            }),
+        );
+        std::fs::write(&root, source).unwrap();
+        std::fs::write(
+            tmp.path().join("power.kicad_sch"),
+            super::net_resolution_tests::WIRED_SHEET,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("load.kicad_sch"), LOAD_SHEET).unwrap();
+        root
+    }
+
+    fn rail_issues(findings: &Value) -> Vec<(String, String)> {
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["category"] == "power")
+            .map(|finding| {
+                (
+                    finding["severity"].as_str().unwrap().to_string(),
+                    finding["issue"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Global rails are one net across the design. Audited per sheet, the Load
+    /// sheet's `+3V3` was "undecoupled" although the Power sheet decouples it,
+    /// and its missing test point was reported once per sheet.
+    #[tokio::test]
+    async fn hierarchy_scope_judges_a_global_rail_on_the_whole_design() {
+        let tmp = TempDir::new().unwrap();
+        let root = power_and_load_hierarchy(&tmp);
+
+        let audit = tool_json(
+            handle_audit_power_rails(
+                &json!({ "schematic": root.display().to_string(), "schematic_scope": "hierarchy" }),
+                &test_ctx(),
+            )
+            .await
+            .unwrap(),
+        );
+        let expected = vec![
+            (
+                "warning".to_string(),
+                "Power rail 'VBUS' has no bulk capacitance (>= 10uF)".to_string(),
+            ),
+            (
+                "info".to_string(),
+                "Power rail '+3V3' has no test point".to_string(),
+            ),
+        ];
+        assert_eq!(rail_issues(&audit["findings"]), expected, "{audit}");
+        let pooled = audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["rail"] == "+3V3")
+            .unwrap();
+        assert_eq!(pooled["sources"].as_array().unwrap().len(), 2, "{pooled}");
+
+        // The review's default severity filter (warning) leaves the info out.
+        let report = review(&root, None).await;
+        assert_eq!(
+            rail_issues(&report["design_review"]["findings"]),
+            expected[..1],
+            "{report}"
+        );
     }
 
     #[tokio::test]
@@ -2413,7 +2714,7 @@ mod net_resolution_tests {
     ///
     /// Nothing here is near enough to a label for the old scan: C1's pin is
     /// 11.8 mm from the `VBUS` label, and `+3V3` has no label at all.
-    const WIRED_SHEET: &str = r##"(kicad_sch
+    pub(super) const WIRED_SHEET: &str = r##"(kicad_sch
   (version 20250610)
   (generator "konnect")
   (generator_version "10.0")
@@ -2912,6 +3213,59 @@ mod net_resolution_tests {
         assert_eq!(body["findings"].as_array().unwrap().len(), 0, "{body}");
     }
 
+    /// The review reports the same circuit-check issues as the readiness
+    /// check: here the project ignores `tracks_crossing`, the only report of
+    /// a track joining a track of another net (measured), and the review
+    /// gives NEEDS ATTENTION, not
+    /// LOOKS GOOD. LOOKS GOOD would be right only if every check that can
+    /// report a short ran, as in the second case.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ignored_check_that_can_hide_a_short_needs_attention() {
+        let file = sheet(MULTI_UNIT_POWER_SHEET);
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (version 20260206) (generator \"pcbnew\"))",
+        )
+        .unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        // This fixture's review is INCOMPLETE for reasons unrelated to DRC,
+        // so the verdict itself cannot show the change; the warning count,
+        // which gives NEEDS ATTENTION on a complete review, is asserted.
+        let mut warnings = Vec::new();
+        for (ignored, attention) in [("tracks_crossing", true), ("missing_courtyard", false)] {
+            let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
+                dir.path(),
+                &format!(
+                    r#"printf '%s' '{{"violations":[],"unconnected_items":[],"schematic_parity":[],"ignored_checks":[{{"key":"{ignored}","description":"d"}}]}}' > "$out""#
+                ),
+            );
+            let mut ctx = test_ctx();
+            ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+            let body = audit_json(
+                handle_run_design_review(
+                    &json!({
+                        "schematic": file.path().to_str().unwrap(),
+                        "board": board.to_str().unwrap(),
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap(),
+            );
+            let review = body["design_review"].to_string();
+            assert_eq!(
+                review.contains("circuit_checks"),
+                attention,
+                "{ignored}: {review}"
+            );
+            warnings.push(body["design_review"]["warnings"].as_u64().unwrap());
+        }
+        assert_eq!(warnings[0], warnings[1] + 1, "{warnings:?}");
+    }
+
     /// The same sheet through `run_design_review`: a multi-unit part no longer
     /// makes the review incomplete, because its units are now audited.
     #[tokio::test]
@@ -2965,5 +3319,64 @@ mod net_resolution_tests {
                 (3, vec!["4".into(), "5".into(), "9".into()]),
             ]
         );
+    }
+}
+
+/// The review's message for a DRC category `missing` from `report`. Parity
+/// is null for one of two reasons, and the fix is different: an older
+/// kicad-cli, or no schematic beside the board for it to compare against
+/// (#516). Unconnected items are null also when the project set that check
+/// to "ignore" and the second DRC run that counts them failed.
+fn missing_drc_category_message(missing: &str, report: &cli::DrcReport) -> String {
+    match (
+        missing,
+        &report.schematic_parity_diagnostic,
+        &report.unconnected_items_diagnostic,
+    ) {
+        ("schematic_parity", Some(reason), _) => format!(
+            "schematic parity was not checked: {reason}; this review cannot speak to whether \
+             the board matches its schematic"
+        ),
+        ("unconnected_items", _, Some(reason)) => {
+            format!("{reason}; this review cannot speak to whether the board is routed")
+        }
+        _ => format!(
+            "kicad-cli did not report '{missing}', so this review cannot speak to that class of \
+             problem"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod missing_drc_category_tests {
+    use super::*;
+
+    fn report(unconnected: Option<&str>) -> cli::DrcReport {
+        cli::DrcReport {
+            violations: Vec::new(),
+            unconnected_items: None,
+            schematic_parity: Some(Vec::new()),
+            ownership_diagnostic: None,
+            schematic_parity_diagnostic: None,
+            unconnected_items_diagnostic: unconnected.map(str::to_string),
+            unconnected_items_waiver: None,
+            excluded: Vec::new(),
+            ignored_checks: Some(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn an_ignored_unconnected_check_is_named_in_the_review() {
+        let message = missing_drc_category_message(
+            "unconnected_items",
+            &report(Some(
+                "p.kicad_pro sets the unconnected-items check to \"ignore\"",
+            )),
+        );
+        assert!(message.contains("ignore"), "{message}");
+        assert!(message.contains("routed"), "{message}");
+        // Without a diagnostic, the category was not reported by kicad-cli.
+        let message = missing_drc_category_message("unconnected_items", &report(None));
+        assert!(message.contains("did not report"), "{message}");
     }
 }

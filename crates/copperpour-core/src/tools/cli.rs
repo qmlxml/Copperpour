@@ -232,6 +232,192 @@ pub struct ReportPos {
     pub y: f64,
 }
 
+/// DRC checks whose findings mean the board builds a different circuit from
+/// the schematic, which no fabricator checks: copper of two nets joined, or
+/// parts and pins that differ from the schematic. Their findings give NEEDS
+/// REVIEW in the readiness check, and NEEDS ATTENTION in the design review,
+/// wherever they do not block: open below error, excluded, or with the check
+/// set to "ignore"
+/// (decided 2026-11-22 by the author and an independent second opinion in
+/// agreement). Which check reports a short depends on its shape, measured on
+/// kicad-cli 10.0.8 (`scripts/measure_drc_short_reporting.py`): a track over a
+/// pad of another net gives `shorting_items`, a track joining a track of
+/// another net only `tracks_crossing`. Not here: `footprint_symbol_mismatch`
+/// (a package difference caught at assembly); unconnected items (counted by a
+/// second run).
+pub const CIRCUIT_CHECKS: [&str; 6] = [
+    "shorting_items",
+    "tracks_crossing",
+    "net_conflict",
+    "missing_footprint",
+    "extra_footprint",
+    "duplicate_footprints",
+];
+
+/// Checks that give NEEDS REVIEW only when set to "ignore": a `clearance`
+/// finding at distance 0 is copper of two nets touching, which a fabricator
+/// working from Gerbers cannot see (measured on kicad-cli 10.0.8: a track
+/// over a zone of another net is reported as `clearance`, actual 0, and
+/// `tracks_crossing`, and both disappear when `shorting_items` and
+/// `clearance` are ignored together). A short reported only through
+/// `clearance` has not been measured. Most clearance findings
+/// are tolerances, so an open or excluded one is not treated as a circuit
+/// finding (telling them apart would need KiCad's description text;
+/// docs/BACKLOG.md). Not here: `copper_edge_clearance` (the board edge is not
+/// a net) and `hole_clearance` (not measured).
+pub const IGNORED_CIRCUIT_CHECKS: [&str; 1] = ["clearance"];
+
+/// The checks through which kicad-cli reports a short (measured, see
+/// [`CIRCUIT_CHECKS`]); with any of them skipped, a short can go unreported,
+/// so the SES evidence does not call a route clean. Ignoring `shorting_items`
+/// and `clearance` together also hides `tracks_crossing` (measured).
+pub const SHORT_CHECKS: [&str; 3] = ["shorting_items", "tracks_crossing", "clearance"];
+
+/// How to leave the NEEDS REVIEW a finding of `rule` gives.
+fn circuit_exit(rule: &str) -> &'static str {
+    match rule {
+        "shorting_items" | "tracks_crossing" | "clearance" => {
+            "separate the copper of the two nets, or make an intended short with a net tie \
+             footprint, which DRC accepts"
+        }
+        "net_conflict" => {
+            "make the symbol's pins and the footprint's pads agree: add the pad, mark the pin \
+             unconnected, or correct the net in the schematic, then update the PCB"
+        }
+        "missing_footprint" => {
+            "place the footprint by updating the PCB from the schematic, or set the symbol to \
+             exclude from board"
+        }
+        "extra_footprint" => {
+            "delete the footprint, add it to the schematic, or set its \"not in schematic\" \
+             attribute"
+        }
+        "duplicate_footprints" => "remove the duplicate footprint, or give it its own reference",
+        _ => "fix it in the PCB editor",
+    }
+}
+
+/// The rules of `rules`, each with its exit, as one fix text.
+fn circuit_fix(rules: &std::collections::BTreeSet<&str>, before: &str) -> String {
+    let exits: Vec<String> = rules
+        .iter()
+        .map(|rule| format!("{rule}: {}", circuit_exit(rule)))
+        .collect();
+    format!("{before}{}", exits.join("; "))
+}
+
+impl DrcReport {
+    /// The issues, as (issue, fix) texts, for findings of [`CIRCUIT_CHECKS`]
+    /// that do not block: open below error, excluded, the check set to
+    /// "ignore" (also [`IGNORED_CIRCUIT_CHECKS`]), or skipped checks not
+    /// known. Readiness and the design review both report them, as warnings,
+    /// so the two tools agree.
+    pub fn circuit_issues(&self) -> Vec<(String, String)> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut issues = Vec::new();
+        fn counted(findings: Vec<&DrcViolation>) -> (String, BTreeSet<&str>) {
+            let mut by_rule = BTreeMap::<&str, usize>::new();
+            for v in findings {
+                *by_rule.entry(v.rule.as_str()).or_insert(0) += 1;
+            }
+            let text = by_rule
+                .iter()
+                .map(|(rule, n)| format!("{n} {rule}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (text, by_rule.into_keys().collect())
+        }
+        let open: Vec<_> = self
+            .all()
+            .filter(|v| v.severity != "error" && CIRCUIT_CHECKS.contains(&v.rule.as_str()))
+            .collect();
+        if !open.is_empty() {
+            let (text, rules) = counted(open);
+            issues.push((
+                format!(
+                    "DRC finding(s) at warning severity that mean connections differ from the \
+                     schematic: {text}"
+                ),
+                circuit_fix(&rules, "To fix: "),
+            ));
+        }
+        let excluded: Vec<_> = self
+            .excluded
+            .iter()
+            .filter(|v| CIRCUIT_CHECKS.contains(&v.rule.as_str()))
+            .collect();
+        if !excluded.is_empty() {
+            let (text, rules) = counted(excluded);
+            issues.push((
+                format!(
+                    "DRC finding(s) that mean connections differ from the schematic, which the \
+                     project's DRC exclusions waive: {text}"
+                ),
+                circuit_fix(
+                    &rules,
+                    "Confirm each is intended, then fix it and remove the exclusion (\
+                     excluded_items lists them; run_drc lists all): ",
+                ),
+            ));
+        }
+        match &self.ignored_checks {
+            Some(checks) => {
+                let ignored: BTreeSet<&str> = checks
+                    .iter()
+                    .map(|check| check.key.as_str())
+                    .filter(|key| {
+                        CIRCUIT_CHECKS.contains(key) || IGNORED_CIRCUIT_CHECKS.contains(key)
+                    })
+                    .collect();
+                if !ignored.is_empty() {
+                    // The count of findings is not known: the private copy
+                    // used for unconnected items has no schematic.
+                    issues.push((
+                        format!(
+                            "DRC check(s) set to \"ignore\" in the project: {}; their findings, \
+                             if any, are not reported",
+                            ignored.iter().copied().collect::<Vec<_>>().join(", ")
+                        ),
+                        "Set each to warning or error in Board Setup > Design Rules > Violation \
+                         Severity and re-run DRC; these checks find copper of two nets joined, or \
+                         parts and pins that differ from the schematic, which a fabricator does \
+                         not check"
+                            .to_string(),
+                    ));
+                }
+            }
+            // Neither kicad-cli's report nor the project file said which
+            // checks were skipped, so an ignored short check cannot be ruled
+            // out; reported, not read as none.
+            None => issues.push((
+                "It is not known which DRC checks were skipped: kicad-cli's report did not list \
+                 them, and the project file could not be read"
+                    .to_string(),
+                "Check Board Setup > Design Rules > Violation Severity for checks set to ignore, \
+                 and make the project file readable"
+                    .to_string(),
+            )),
+        }
+        issues
+    }
+
+    /// The checks of [`SHORT_CHECKS`] this run skipped, or `None` when the
+    /// skipped checks are not known.
+    pub fn short_checks_skipped(&self) -> Option<Vec<&str>> {
+        self.ignored_checks.as_ref().map(|checks| {
+            checks
+                .iter()
+                .map(|check| check.key.as_str())
+                .filter(|key| SHORT_CHECKS.contains(key))
+                .collect()
+        })
+    }
+}
+
+/// Excluded findings each summary tool lists one by one (about 12 KB at the
+/// 600 bytes per entry measured in review 2 of the exclusions step).
+pub const EXCLUDED_ITEMS_IN_SUMMARIES: usize = 20;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcViolation {
     pub severity: String,
@@ -251,6 +437,16 @@ pub struct DrcViolation {
     /// violations sharing a rule, a description and a first position differ
     /// nowhere else.
     pub items: Vec<ReportItem>,
+    /// For an excluded item ([`DrcReport::excluded`]), the comment the user
+    /// gave the exclusion in KiCad. Absent for open findings and for an
+    /// exclusion without a comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_comment: Option<String>,
+    /// For an excluded item, the report category kicad-cli listed it under
+    /// (`violations`, `unconnected_items` or `schematic_parity`). Not
+    /// serialised; the code uses it in place of guessing from the rule name.
+    #[serde(skip)]
+    pub excluded_from: Option<&'static str>,
 }
 
 /// Everything `kicad-cli pcb drc` reports, not just the part Konnect used to
@@ -263,8 +459,11 @@ pub struct DrcViolation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcReport {
     pub violations: Vec<DrcViolation>,
-    /// `None` means this kicad-cli did not report the category at all, which
-    /// is not the same as "there are none" and must not be rendered as zero.
+    /// `None` means this kicad-cli did not report the category at all, or the
+    /// board's project sets the check to "ignore" and the second run that
+    /// counts them failed or its other findings differed from the first run's
+    /// (`unconnected_items_diagnostic` says so). Neither is the same as "there are none", and neither may be
+    /// rendered as zero.
     pub unconnected_items: Option<Vec<DrcViolation>>,
     /// `None` also when the parity test could not compare anything: kicad-cli
     /// writes an *empty* array when no schematic exists beside the board,
@@ -281,6 +480,45 @@ pub struct DrcReport {
     /// category at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schematic_parity_diagnostic: Option<String>,
+    /// Why `unconnected_items` is `None` although kicad-cli reported the
+    /// category: the board's project sets that check's severity to "ignore",
+    /// so kicad-cli reported none, and the second run that counts them failed
+    /// or its other findings differed from the first run's. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconnected_items_diagnostic: Option<String>,
+    /// Set when the project sets the unconnected-items check to "ignore" and
+    /// `unconnected_items` therefore comes from a second DRC run on a private
+    /// copy with that check at "error". The items are then reported as
+    /// warnings, since the project waives them; this says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconnected_items_waiver: Option<String>,
+    /// Findings the project's `drc_exclusions` exclude, from every category,
+    /// with the user's comment. kicad-cli reports them only when asked
+    /// (`--severity-exclusions`), marked `"excluded": true`; they are kept
+    /// out of the other lists, so their counts are what KiCad shows as
+    /// open findings. A waiver is shown, not hidden (2026-11-22).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<DrcViolation>,
+    /// The checks kicad-cli skipped because their severity is "ignore", as
+    /// its report lists them (`ignored_checks`, measured on 10.0.8). It names
+    /// the checks the project sets to "ignore" and those KiCad ignores by
+    /// default, so a zero in a skipped check is not read as checked. It is
+    /// the first run's list: `unconnected_items` stays in it when a second
+    /// run counted those items. Repeated keys are listed once; a list with an
+    /// entry that has no string `key` is replaced by the fallback.
+    /// When the report has no list, the runner fills it from the project
+    /// file; `None` when that file cannot be read or parsed, has a non-string
+    /// severity, or gives more than 200 entries (`project_ignored_checks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_checks: Option<Vec<IgnoredCheck>>,
+}
+
+/// One DRC check kicad-cli skipped: its key (the name in Board Setup's
+/// severity table and in a violation's `rule`) and KiCad's description.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IgnoredCheck {
+    pub key: String,
+    pub description: String,
 }
 
 impl DrcReport {
@@ -293,13 +531,114 @@ impl DrcReport {
             .chain(self.schematic_parity.iter().flatten())
     }
 
-    /// Every finding across every category, mutably — the enrichment pass
-    /// walks this so no category can be left behind (#413).
+    /// Every finding across every category, mutably, excluded findings
+    /// included — the enrichment pass walks this so no category can be left
+    /// behind (#413). Unlike [`DrcReport::all`], which counts open findings.
     fn all_mut(&mut self) -> impl Iterator<Item = &mut DrcViolation> {
         self.violations
             .iter_mut()
             .chain(self.unconnected_items.iter_mut().flatten())
             .chain(self.schematic_parity.iter_mut().flatten())
+            .chain(self.excluded.iter_mut())
+    }
+
+    /// The excluded findings as every tool reports them, bounded so a project
+    /// with hundreds of exclusions cannot make the response too large for
+    /// the client (review 2 measured 600 bytes per entry, and a 492 KB
+    /// design review with 489 exclusions). Decided 2026-11-22 by the author
+    /// and an independent second opinion in agreement:
+    /// - `count`, and `errors`, the excluded findings at error severity;
+    /// - `groups`: one per rule and severity, errors first, with its count
+    ///   and the number of distinct comments (`commented` counts those with
+    ///   one). Never cut: KiCad's rule set bounds it to about a hundred.
+    /// - `items`: up to `limit` findings, chosen so that each group has one
+    ///   listed before any group has two, errors first, then by rule and
+    ///   position. Each has rule, severity, description, comment (`null`
+    ///   when the exclusion has none), position and items (the items tell two
+    ///   excluded unconnected items apart); `shown` and `truncated` say
+    ///   whether any were left out;
+    /// - `full_report`: where the complete list is, when the caller wrote it.
+    pub fn excluded_summary(&self, limit: usize, full_report: Option<&str>) -> serde_json::Value {
+        use std::collections::{BTreeMap, BTreeSet};
+        let is_error = |v: &DrcViolation| v.severity == "error";
+        let position = |v: &DrcViolation| v.pos.map_or((f64::MAX, f64::MAX), |p| (p.x, p.y));
+        let mut ordered: Vec<&DrcViolation> = self.excluded.iter().collect();
+        ordered.sort_by(|a, b| {
+            (!is_error(a))
+                .cmp(&!is_error(b))
+                .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| a.severity.cmp(&b.severity))
+                .then_with(|| {
+                    position(a)
+                        .partial_cmp(&position(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        // Groups in the same order; each entry: (count, commented, comments).
+        type Group<'a> = (usize, usize, BTreeSet<&'a str>);
+        let mut groups: BTreeMap<(bool, &str, &str), Group> = BTreeMap::new();
+        for v in &ordered {
+            let group = groups
+                .entry((!is_error(v), v.rule.as_str(), v.severity.as_str()))
+                .or_default();
+            group.0 += 1;
+            if let Some(comment) = v.exclusion_comment.as_deref() {
+                group.1 += 1;
+                group.2.insert(comment);
+            }
+        }
+        // Round by round: the n-th finding of every group before the
+        // (n+1)-th of any, so a large group cannot take every place.
+        let mut rank: BTreeMap<(bool, &str, &str), usize> = BTreeMap::new();
+        let mut ranked: Vec<(usize, usize, &DrcViolation)> = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, v)| {
+                let r = rank
+                    .entry((!is_error(v), v.rule.as_str(), v.severity.as_str()))
+                    .or_insert(0);
+                *r += 1;
+                (*r, index, *v)
+            })
+            .collect();
+        ranked.sort_by_key(|(r, index, _)| (*r, *index));
+        let mut chosen: Vec<(usize, &DrcViolation)> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, index, v)| (index, v))
+            .collect();
+        chosen.sort_by_key(|(index, _)| *index);
+        let items: Vec<serde_json::Value> = chosen
+            .iter()
+            .map(|(_, v)| {
+                serde_json::json!({
+                    "rule": v.rule,
+                    "severity": v.severity,
+                    "description": v.description,
+                    "comment": v.exclusion_comment,
+                    "pos": v.pos,
+                    "items": v.items,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "count": self.excluded.len(),
+            "errors": self.excluded.iter().filter(|v| is_error(v)).count(),
+            "groups": groups
+                .iter()
+                .map(|((_, rule, severity), (count, commented, comments))| serde_json::json!({
+                    "rule": rule,
+                    "severity": severity,
+                    "count": count,
+                    "commented": commented,
+                    "distinct_comments": comments.len(),
+                }))
+                .collect::<Vec<_>>(),
+            "shown": items.len(),
+            "truncated": items.len() < self.excluded.len(),
+            "items": items,
+            "full_report": full_report,
+        })
     }
 
     pub fn error_count(&self) -> usize {
@@ -393,24 +732,214 @@ async fn run_cli(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<Stri
 
 /// [`run_cli`], keeping stderr as well.
 async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<CliOutput> {
+    run_cli_owned(cli, args, timeout_dur, false).await
+}
+
+/// `path` as a kicad-cli argument. kicad-cli takes its arguments as text, so
+/// a path that is not valid UTF-8 is an error naming it rather than a panic
+/// or an empty argument (an empty `--output` would make kicad-cli write into
+/// the server's current folder).
+fn cli_arg(path: &Path) -> Result<&str> {
+    path.to_str().with_context(|| {
+        format!(
+            "the path {} is not valid UTF-8, which kicad-cli's arguments require",
+            path.display()
+        )
+    })
+}
+
+/// How one kicad-cli call is run: its time limit, and whether it works on a
+/// private copy or on the user's own files. Either way it is killed past the
+/// limit (see [`run_cli_owned`]); on the user's files the timeout error also
+/// says what the kill can leave there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CliRun {
+    timeout: Duration,
+    on_private_copy: bool,
+}
+
+impl CliRun {
+    /// On the user's own files.
+    pub(crate) const ON_PROJECT: Self = Self {
+        timeout: LONG_TIMEOUT,
+        on_private_copy: false,
+    };
+    /// On a copy nothing of the user's depends on.
+    pub(crate) const ON_PRIVATE_COPY: Self = Self {
+        timeout: LONG_TIMEOUT,
+        on_private_copy: true,
+    };
+}
+
+impl CliRun {
+    /// The time limit. A test can shorten it for the calls inside
+    /// [`test_support::with_cli_limit`], so the public functions are tested
+    /// with the run they choose themselves.
+    fn limit(self) -> Duration {
+        #[cfg(test)]
+        if let Ok(limit) = test_support::CLI_LIMIT.try_with(|limit| *limit) {
+            return limit;
+        }
+        self.timeout
+    }
+}
+
+/// How long a killed kicad-cli is waited for before the call returns.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// A kicad-cli that did not finish within `limit`. A caller can tell it from
+/// a kicad-cli that ran and failed with `downcast_ref`.
+#[derive(Debug)]
+pub(crate) struct CliTimedOut {
+    pub limit: Duration,
+    pub process: TimedOutProcess,
+    /// Whether it worked on the user's own files rather than a private copy.
+    pub on_project: bool,
+}
+
+/// What became of a kicad-cli that ran past its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimedOutProcess {
+    /// Killed and seen to exit.
+    Stopped,
+    /// Sent a kill signal, but not seen to exit within [`KILL_WAIT`].
+    KillUnconfirmed,
+}
+
+impl std::fmt::Display for CliTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = self.limit.as_secs_f64();
+        match self.process {
+            TimedOutProcess::Stopped => write!(
+                f,
+                "kicad-cli did not finish within {limit} s and was stopped"
+            )?,
+            TimedOutProcess::KillUnconfirmed => write!(
+                f,
+                "kicad-cli did not finish within {limit} s; it was sent a kill signal but had \
+                 not exited {} s later, so it may still be running",
+                KILL_WAIT.as_secs()
+            )?,
+        }
+        if self.on_project {
+            // Measured on kicad-cli 10.0.7: the lock holds only the user and
+            // host name; a later kicad-cli ignores it; KiCad opens the project
+            // without asking, or, with another KiCad instance running, asks
+            // once ("Open Anyway"). It is not removed here: KiCad may have
+            // written a lock with the same contents during the run.
+            write!(
+                f,
+                ". Files it was writing may be incomplete. Its lock file \
+                 (~<project>.kicad_pro.lck beside the project) may remain; KiCad may then ask \
+                 before opening the project, and the file can be deleted when no KiCad has the \
+                 project open"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CliTimedOut {}
+
+/// Run kicad-cli, and kill it (on Unix, its whole process group) and wait for
+/// it if it runs past `timeout_dur`.
+///
+/// Calls on the user's own files are killed too (decided 2026-11-21 in
+/// review 3, with an independent second opinion in agreement; see
+/// docs/development/2026-11-21-00-Snapshot_exports_and_UTF8_paths.md). They
+/// used to be left running, because a killed kicad-cli leaves the project's
+/// lock file behind. That did not hold: dropping the call closed kicad-cli's
+/// output pipes, so one still printing progress died at its next line anyway,
+/// and one that never exited held the same lock with no limit and no report.
+/// `on_private_copy` only changes what the timeout error says.
+async fn run_cli_owned(
+    cli: &str,
+    args: &[&str],
+    timeout_dur: Duration,
+    on_private_copy: bool,
+) -> Result<CliOutput> {
     info!("[BETA] kicad-cli {} {}", cli, args.join(" "));
 
     let exe = resolve_cli_executable(cli);
     let mut cmd = Command::new(&exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Stdin is the MCP pipe in stdio mode; a child must not hold it.
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A cancelled call kills it too.
+        .kill_on_drop(true);
+    // A killed process's own children are not killed with it: a configured
+    // `kicad_cli` that is a wrapper script starting kicad-cli as a child would
+    // leave kicad-cli running. In its own process group, the whole group is
+    // killed on timeout.
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     #[cfg(test)]
-    let child = test_support::spawn_cli(&mut cmd)
+    let mut child = test_support::spawn_cli(&mut cmd)
         .with_context(|| format!("Failed to spawn kicad-cli: {}", cli))?;
     #[cfg(not(test))]
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn kicad-cli: {}", cli))?;
 
-    let output = timeout(timeout_dur, child.wait_with_output())
-        .await
-        .with_context(|| format!("kicad-cli timed out after {:?}", timeout_dur))?
-        .with_context(|| "kicad-cli process failed")?;
+    // Read the pipes here rather than through `wait_with_output`, which takes
+    // the child: on timeout it must be killed and waited for before the caller
+    // removes a private copy. On Windows a process still running in that
+    // folder makes the removal fail, and `TempDir` ignores the failure. The
+    // wait has its own limit, so a kicad-cli that cannot be ended is reported
+    // rather than holding the call.
+    // A cancelled call drops this future. `kill_on_drop` then kills only the
+    // started process; this guard kills its whole process group as well.
+    #[cfg(unix)]
+    let mut group = GroupKillOnDrop(child.id().and_then(|pid| i32::try_from(pid).ok()));
+    let mut stdout = child.stdout.take().context("kicad-cli has no stdout")?;
+    let mut stderr = child.stderr.take().context("kicad-cli has no stderr")?;
+    let finished = timeout(timeout_dur, async {
+        use tokio::io::AsyncReadExt;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read_out, read_err) =
+            tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        read_out?;
+        read_err?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
+    })
+    .await;
+    // From here the call is not cancelled; the arms below end the process
+    // themselves, and a waited-for group's id may be reused.
+    #[cfg(unix)]
+    {
+        if matches!(finished, Ok(Ok(_))) {
+            group.0 = None;
+        }
+    }
+    let output = match finished {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            // Reading its output failed: end it, as on a timeout.
+            kill_and_wait(&mut child).await;
+            return Err(error).context("kicad-cli process failed");
+        }
+        Err(_) => {
+            let process = if kill_and_wait(&mut child).await {
+                TimedOutProcess::Stopped
+            } else {
+                TimedOutProcess::KillUnconfirmed
+            };
+            return Err(CliTimedOut {
+                limit: timeout_dur,
+                process,
+                on_project: !on_private_copy,
+            }
+            .into());
+        }
+    };
 
     if !output.stderr.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -435,6 +964,38 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+/// Kills the process group `.0` when dropped, unless cleared first. Only for
+/// a group whose leader has not been waited for, so its id is not reused.
+#[cfg(unix)]
+struct GroupKillOnDrop(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: `kill` has no memory effects; a negative pid names the
+            // process group the child leads (`process_group(0)` at spawn).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Kill `child` (on Unix, its whole process group; see [`run_cli_owned`]) and
+/// wait up to [`KILL_WAIT`] for it to exit. Returns whether it exited.
+async fn kill_and_wait(child: &mut tokio::process::Child) -> bool {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: `kill` has no memory effects; a negative pid names the
+        // process group the child leads (`process_group(0)` at spawn).
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    matches!(timeout(KILL_WAIT, child.kill()).await, Ok(Ok(())))
 }
 
 /// An export command returning success is necessary but not sufficient: KiCad
@@ -637,6 +1198,978 @@ pub(crate) mod test_support {
         )
     }
 
+    /// A cancelled call (its future dropped, as the HTTP transport does when
+    /// a client disconnects) kills the wrapper's child too, not only the
+    /// started process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cancelled_call_kills_the_children_of_a_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "wrapper-kicad-cli",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+            "",
+        );
+        let call = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(60), true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .is_err());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let gone = || process_is_gone(pid.trim());
+        for _ in 0..50 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone(),
+            "the wrapper's child (pid {}) still runs",
+            pid.trim()
+        );
+    }
+
+    /// On the user's project, a kicad-cli that outlives its timeout is killed
+    /// too, and the error says what the kill can leave in the project. It
+    /// used to be left running; see [`run_cli_owned`] for why that changed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timed_out_kicad_cli_on_a_live_project_is_killed_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+            "@exit /b 0\r\n",
+        );
+        let Err(error) = run_cli_captured(cli.to_str().unwrap(), &[], Duration::from_secs(2)).await
+        else {
+            panic!("the fake kicad-cli sleeps past the timeout");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped);
+        assert!(timed_out.on_project);
+        let message = error.to_string();
+        assert!(message.contains("kicad_pro.lck"), "{message}");
+        assert!(message.contains("may be incomplete"), "{message}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kicad-cli (pid {}) still exists",
+            pid.trim()
+        );
+    }
+
+    /// On a private copy, a kicad-cli that outlives its timeout must be
+    /// killed, not left running while the caller deletes the copy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timed_out_kicad_cli_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+            "@exit /b 0\r\n",
+        );
+        let result = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(2), true).await;
+        let Err(error) = result else {
+            panic!("the fake kicad-cli sleeps past the timeout");
+        };
+        assert!(error.downcast_ref::<CliTimedOut>().is_some(), "{error:#}");
+        // Waited for before returning, so the caller can remove its copy at
+        // once: the process has already been reaped.
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kicad-cli (pid {}) still exists when the call returns",
+            pid.trim()
+        );
+    }
+
+    tokio::task_local! {
+        /// See [`CliRun::limit`].
+        pub(super) static CLI_LIMIT: Duration;
+    }
+
+    /// Run `call` with the limit of every kicad-cli call inside it that takes a
+    /// [`CliRun`] set to `limit`. Calls with a fixed limit ignore it.
+    pub(crate) async fn with_cli_limit<T>(
+        limit: Duration,
+        call: impl std::future::Future<Output = T>,
+    ) -> T {
+        CLI_LIMIT.scope(limit, call).await
+    }
+
+    /// Whether process `pid` has ended: its `/proc` entry is gone, or no
+    /// longer readable (seen while a killed process is torn down; the folder
+    /// can outlast its `stat` file by more than a second under load), or it
+    /// is a zombie or dead.
+    #[cfg(target_os = "linux")]
+    fn process_is_gone(pid: &str) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => matches!(
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next()),
+                Some("Z" | "X")
+            ),
+        }
+    }
+
+    /// A fake `kicad-cli pcb drc` that behaves as the real one does with a
+    /// board that has one unrouted connection: it reports that item unless
+    /// the `<stem>.kicad_pro` beside the board it is given sets the
+    /// unconnected-items check to "ignore" (with any spacing), and then
+    /// reports none. With no project file beside the board it fails, so a
+    /// second run whose copy lacks one cannot pass for a counted one. Before it
+    /// exits it runs `after` (shell), for a test to change files.
+    pub(crate) fn severity_aware_drc_cli(dir: &Path, after: &str) -> PathBuf {
+        write_script(
+            dir,
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nall=\"$*\"\nout=''\nboard=''\nwhile [ \"$#\" -gt 0 ]; do\n  \
+                 if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; else board=\"$1\"; fi\n  \
+                 shift\ndone\n\
+                 pro=\"${{board%.kicad_pcb}}.kicad_pro\"\n\
+                 test -f \"$pro\" || exit 7\n\
+                 if grep -Eq 'unconnected_items\" *: *\"ignore' \"$pro\"; \
+                 then items=''; else \
+                 items='{{\"type\":\"unconnected_items\",\"severity\":\"error\",\"description\":\"Missing connection between items\",\"items\":[]}}'; fi\n\
+                 printf '{{\"violations\":[],\"unconnected_items\":[%s],\"schematic_parity\":[]}}' \"$items\" > \"$out\"\n\
+                 {after}\nexit 0\n"
+            ),
+            "",
+        )
+    }
+
+    /// A fake kicad-cli that records its process id in `pid_file` and sleeps.
+    #[cfg(target_os = "linux")]
+    fn sleeping_cli(dir: &Path, pid_file: &Path) -> String {
+        write_script(
+            dir,
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+            "",
+        )
+        .to_str()
+        .unwrap()
+        .to_string()
+    }
+
+    /// The three exports the manufacturing package runs on its JLCPCB
+    /// snapshot, called as the package calls them, kill kicad-cli past the
+    /// limit and wait for it, so the call returns with no kicad-cli still
+    /// working in the staging folders it is about to remove.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exports_on_a_private_copy_kill_a_timed_out_kicad_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = sleeping_cli(dir.path(), &pid_file);
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let check = |name: &str, result: Result<()>| {
+            let Err(error) = result else {
+                panic!("{name}: the fake kicad-cli sleeps past the limit");
+            };
+            assert!(
+                error.downcast_ref::<CliTimedOut>().is_some(),
+                "{name}: {error:#}"
+            );
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                "{name}: kicad-cli (pid {}) still exists",
+                pid.trim()
+            );
+            std::fs::remove_file(&pid_file).unwrap();
+        };
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // Long enough that the fake has written its pid on a loaded machine.
+        let limit = Duration::from_secs(2);
+        let run = CliRun::ON_PRIVATE_COPY;
+        let result = with_cli_limit(
+            limit,
+            export_gerber_with(&cli, &board, &out, &["F.Cu"], run),
+        )
+        .await;
+        check("gerber", result.map(|_| ()));
+        let result = with_cli_limit(limit, export_drill_with(&cli, &board, &out, run)).await;
+        check("drill", result.map(|_| ()));
+        let result = with_cli_limit(
+            limit,
+            export_position_file_excluding_dnp_on_private_copy(
+                &cli,
+                &board,
+                &out.join("pos.csv"),
+                "csv",
+                "mm",
+                "both",
+            ),
+        )
+        .await;
+        check("positions", result);
+    }
+
+    /// A configured `kicad_cli` that is a wrapper script starting kicad-cli as
+    /// a child, not replacing itself with it: the kill reaches the child too,
+    /// so no kicad-cli keeps writing into the copy the caller then removes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_kill_on_timeout_reaches_the_children_of_a_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "wrapper-kicad-cli",
+            &format!(
+                "#!/bin/sh
+sleep 30 &
+echo $! > \"{}\"
+wait
+",
+                pid_file.display()
+            ),
+            "",
+        );
+        let result = run_cli_owned(cli.to_str().unwrap(), &[], Duration::from_secs(2), true).await;
+        let Err(error) = result else {
+            panic!("the wrapper waits past the limit");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped, "{error:#}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // Reaped by init once killed; give it a moment.
+        let gone = || process_is_gone(pid.trim());
+        for _ in 0..50 {
+            if gone() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone(),
+            "the wrapper's child (pid {}) still runs",
+            pid.trim()
+        );
+    }
+
+    /// A kicad-cli still printing progress when the limit passes is stopped
+    /// at once, not left to die at its next line of output. Before, the call
+    /// on the user's files dropped the pipes, and such a process died of
+    /// SIGPIPE at an unchosen moment while the error said it was left running
+    /// (measured on kicad-cli 10.0.7 in review 3).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_kicad_cli_still_writing_output_is_stopped_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let cli = write_script(
+            dir.path(),
+            "talking-kicad-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nwhile true; do echo Plotted; sleep 0.2; done\n",
+                pid_file.display()
+            ),
+            "",
+        );
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let result = with_cli_limit(
+            Duration::from_secs(2),
+            export_gerber_with(
+                cli.to_str().unwrap(),
+                &board,
+                &out,
+                &["F.Cu"],
+                CliRun::ON_PROJECT,
+            ),
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("the fake never finishes");
+        };
+        let timed_out = error.downcast_ref::<CliTimedOut>().expect("a timeout");
+        assert_eq!(timed_out.process, TimedOutProcess::Stopped);
+        assert!(timed_out.on_project, "{error:#}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "kicad-cli (pid {}) still exists",
+            pid.trim()
+        );
+    }
+
+    const IGNORE: &str =
+        r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#;
+    const ERROR: &str =
+        r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#;
+
+    /// kicad-cli 10.0.8 skips a byte-order mark and allows `//` comments
+    /// (measured in review 2) and `/* */` comments (review 3), so the same
+    /// file must read as "ignore" here.
+    #[tokio::test]
+    async fn a_project_file_is_read_as_kicad_cli_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("b.kicad_pro");
+        assert_eq!(
+            unconnected_severity(&project).await,
+            UnconnectedSeverity::Absent
+        );
+        for text in [
+            format!("\u{feff}{IGNORE}"),
+            format!("// written by a script\n{IGNORE}\n// end"),
+            IGNORE.replace("\"ignore\"", "\"ignore\" // switched off\n"),
+            format!("/* written by a script */ {IGNORE}"),
+        ] {
+            std::fs::write(&project, &text).unwrap();
+            assert_eq!(
+                unconnected_severity(&project).await,
+                UnconnectedSeverity::Ignore,
+                "{text}"
+            );
+        }
+        // A `//` inside a string is not a comment.
+        std::fs::write(
+            &project,
+            r#"{"meta":{"url":"http://x"},"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unconnected_severity(&project).await,
+            UnconnectedSeverity::Ignore
+        );
+        std::fs::write(&project, ERROR).unwrap();
+        assert_eq!(
+            unconnected_severity(&project).await,
+            UnconnectedSeverity::Reported
+        );
+        std::fs::write(&project, "{ truncated").unwrap();
+        assert!(matches!(
+            unconnected_severity(&project).await,
+            UnconnectedSeverity::Unreadable(_)
+        ));
+    }
+
+    /// A project file that is not a regular file is not read: a FIFO would
+    /// block the call, and a link to a device would fill memory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_project_file_that_is_a_device_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("b.kicad_pro");
+        std::os::unix::fs::symlink("/dev/zero", &project).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            unconnected_severity(&project).await,
+            UnconnectedSeverity::Unreadable(_)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The project says "ignore" when kicad-cli starts and "error" when it ends,
+    /// as if the user saved Board Setup during the run. kicad-cli applied
+    /// "ignore" and reported none, so the count comes from the second run
+    /// with the check at "error", shown as waived. A count straight from the
+    /// first run would be right only if neither read said "ignore" (the
+    /// control).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_severity_changed_during_the_run_still_gets_the_real_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        std::fs::write(&project, IGNORE).unwrap();
+        let error_file = dir.path().join("error.json");
+        std::fs::write(&error_file, ERROR).unwrap();
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!("cp \"{}\" \"{}\"", error_file.display(), project.display()),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        let items = report.unconnected_items.as_ref().expect("a count");
+        assert_eq!(items.len(), 1, "{report:?}");
+        assert_eq!(items[0].severity, "warning");
+        assert!(report.unconnected_items_waiver.is_some(), "{report:?}");
+        assert!(report.unconnected_items_diagnostic.is_none());
+        // Control: "error" before and after gives the first run's count.
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        let items = report.unconnected_items.as_ref().expect("a count");
+        assert_eq!(items[0].severity, "error");
+        assert!(report.unconnected_items_waiver.is_none());
+    }
+
+    /// The second run gets the caller's refill flag, and the board's custom
+    /// rules file beside its copy: with zones refilled, a zone-connection
+    /// rule changes what the refill connects (measured in review 1).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_second_run_gets_the_refill_flag_and_the_rules_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        std::fs::write(board.with_extension("kicad_dru"), "(version 1)").unwrap();
+        let record = dir.path().join("second-run");
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!(
+                "case \"$board\" in */copperpour-drc-*) \
+                 echo \"$all\" > \"{record}\"; \
+                 test -f \"${{board%.kicad_pcb}}.kicad_dru\" && echo rules >> \"{record}\";; esac",
+                record = record.display()
+            ),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, true).await.unwrap();
+        assert!(report.unconnected_items_waiver.is_some(), "{report:?}");
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(1));
+        let seen = std::fs::read_to_string(&record).unwrap();
+        assert!(seen.contains("--refill-zones"), "{seen}");
+        assert!(seen.contains("rules"), "{seen}");
+    }
+
+    /// A project file replaced between reads by one of another shape gives
+    /// an error from the second run, never a panic.
+    #[tokio::test]
+    async fn a_project_of_another_shape_fails_the_second_run_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        for text in [
+            r#"{"board":"x"}"#,
+            "[1]",
+            r#"{"board":{"design_settings":[]}}"#,
+        ] {
+            std::fs::write(&project, text).unwrap();
+            let error = forced_drc("unused", &board, &project, false)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("rule_severities"),
+                "{text}: {error:#}"
+            );
+        }
+    }
+
+    /// A FIFO in place of a file is refused at once, through the open
+    /// handle: opening it would otherwise block until a writer appears.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("b.kicad_pro");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo has no memory effects.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(read_regular_file(&fifo, 1024).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A rules file that exists but is not a regular file fails the second
+    /// run, so the category stays unchecked: without the rules the count
+    /// would not be the project's when zones are refilled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rules_file_that_cannot_be_copied_leaves_the_category_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        std::fs::create_dir(board.with_extension("kicad_dru")).unwrap();
+        let cli = severity_aware_drc_cli(dir.path(), "");
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert!(report.unconnected_items.is_none(), "{report:?}");
+        assert!(report
+            .unconnected_items_diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("kicad_dru")));
+    }
+
+    /// The second run's other findings are compared with the first run's
+    /// on each call: here the board gains a violation between the runs (the
+    /// fake reports one only on the copy), so the copy did not see what the
+    /// project saw and its count is not used. Using it would be right only
+    /// when both runs agree, which every other second-run test covers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_run_that_saw_something_else_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            r#"case "$board" in */copperpour-drc-*) sed -i 's/"violations":\[\]/"violations":[{"type":"clearance","severity":"error","description":"x","items":[]}]/' "$out";; esac"#,
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert!(report.unconnected_items.is_none(), "{report:?}");
+        assert!(report
+            .unconnected_items_diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("differ")));
+    }
+
+    /// At "ignore", excluded findings are taken from the first run, and the
+    /// excluded unconnected items from the second run only, at the
+    /// project's reporting severity. Here both runs report one excluded
+    /// clearance error and one excluded unconnected item, as when kicad-cli
+    /// applied "error" because the file was saved during the run: two
+    /// excluded findings result, not three or four.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excluded_items_at_ignore_are_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            r#"printf '%s' '{"violations":[{"type":"clearance","severity":"error","description":"c","excluded":true,"comment":"ok","items":[]}],"unconnected_items":[{"type":"unconnected_items","severity":"error","description":"Missing connection between items","excluded":true,"comment":"","items":[]}],"schematic_parity":[]}' > "$out""#,
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(
+            report.unconnected_items.as_ref().map(Vec::len),
+            Some(0),
+            "{report:?}"
+        );
+        let rules: Vec<(&str, &str)> = report
+            .excluded
+            .iter()
+            .map(|item| (item.rule.as_str(), item.severity.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            [("clearance", "error"), ("unconnected_items", "warning")]
+        );
+        let listed = &report.excluded_summary(20, None)["items"];
+        assert!(listed[1]["comment"].is_null(), "{listed}");
+        assert!(listed[0]["items"].is_array());
+    }
+
+    /// The two runs' comparison counts excluded violations too, so an edit
+    /// between the runs that only adds an excluded finding is seen. Treating
+    /// the reports as equal would be right only if the excluded findings
+    /// matched as well.
+    #[test]
+    fn the_run_comparison_sees_excluded_violations() {
+        let raw = |excluded: bool| {
+            serde_json::json!({"violations": [{"type": "clearance", "severity": "error",
+                "description": "c", "excluded": excluded, "items": []}]})
+        };
+        let open = parse_drc_report(&raw(false)).unwrap();
+        let excluded = parse_drc_report(&raw(true)).unwrap();
+        let none = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        assert_ne!(comparable_findings(&excluded), comparable_findings(&none));
+        assert_ne!(comparable_findings(&excluded), comparable_findings(&open));
+    }
+
+    /// The listing is bounded: every excluded finding is counted and grouped
+    /// by rule and severity, and at most `limit` are listed, errors first, with the
+    /// cut declared. Listing all would be right only while the response fits
+    /// the client, which 489 entries (293 KB) did not in review 2.
+    #[test]
+    fn the_excluded_listing_is_bounded_and_counts_every_finding() {
+        let finding = |rule: &str, severity: &str, comment: Option<&str>| DrcViolation {
+            severity: severity.into(),
+            description: String::new(),
+            rule: rule.into(),
+            pos: None,
+            items: Vec::new(),
+            exclusion_comment: comment.map(str::to_string),
+            excluded_from: Some("violations"),
+        };
+        let mut report = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        for n in 0..30 {
+            report.excluded.push(finding(
+                "courtyards_overlap",
+                "error",
+                Some(&format!("item {n}")),
+            ));
+        }
+        for _ in 0..30 {
+            report.excluded.push(finding("text_height", "error", None));
+        }
+        report
+            .excluded
+            .push(finding("via_dangling", "warning", Some("testpoint")));
+        let summary = report.excluded_summary(5, Some("/tmp/report.json"));
+        assert_eq!(summary["count"], 61);
+        assert_eq!(summary["errors"], 60);
+        assert_eq!(summary["shown"], 5);
+        assert_eq!(summary["truncated"], true);
+        // Every group is listed, errors first, and none is cut.
+        let groups: Vec<_> = summary["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| (g["rule"].as_str().unwrap(), g["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("courtyards_overlap", 30),
+                ("text_height", 30),
+                ("via_dangling", 1)
+            ]
+        );
+        assert_eq!(summary["groups"][0]["distinct_comments"], 30);
+        assert_eq!(summary["groups"][1]["commented"], 0);
+        // Each group gets a listed item before any gets two.
+        let rules: Vec<_> = summary["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["rule"].as_str().unwrap())
+            .collect();
+        assert!(
+            rules.contains(&"text_height") && rules.contains(&"via_dangling"),
+            "{rules:?}"
+        );
+        assert!(summary["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["comment"].is_null()));
+        assert_eq!(summary["full_report"], "/tmp/report.json");
+    }
+
+    /// The project changes from "error" to "ignore" during the run. The read
+    /// after the run says "ignore", so the second run counts the items: if
+    /// kicad-cli read the file after the save, it applied "ignore" and its
+    /// empty list is not a checked zero. Here the fake read "error", but its
+    /// report is replaced by an empty one, as if it had applied "ignore"; the
+    /// read after the run says "ignore", so the second run supplies the
+    /// count, as a waiver.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_to_ignore_during_the_run_does_not_hide_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        std::fs::write(&project, ERROR).unwrap();
+        let ignore_file = dir.path().join("ignore.json");
+        std::fs::write(&ignore_file, IGNORE).unwrap();
+        // The fake reads the project, then the project file is changed, then it reports
+        // as if it had read "ignore": the case the read after the run is for.
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!(
+                "case \"$board\" in */copperpour-drc-*) ;; *) cp \"{}\" \"{}\"; \
+                 printf '%s' '{{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}}' > \"$out\";; esac",
+                ignore_file.display(),
+                project.display()
+            ),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(
+            report.unconnected_items.as_ref().map(Vec::len),
+            Some(1),
+            "{report:?}"
+        );
+        assert!(report.unconnected_items_waiver.is_some());
+    }
+
+    /// When the project ignores the check and the second run fails, the
+    /// category stays unchecked, never a zero: here the fake kicad-cli fails
+    /// on the private copy. Leaving it unchecked would be wrong only with a
+    /// count from that run, which the other second-run tests have.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_second_run_leaves_the_category_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */copperpour-drc-*) exit 1;; esac\n\
+             while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    shift\n    \
+             printf '%s' '{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}' > \"$1\"\n  \
+             fi\n  shift\ndone\nexit 0\n",
+            "",
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert!(report.unconnected_items.is_none(), "{report:?}");
+        assert!(report
+            .unconnected_items_diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("second run")));
+    }
+
+    /// A list kicad-cli reported with items is kept whatever the project
+    /// file says when it is read: the items are findings kicad-cli made.
+    /// Discarding them would be wrong in every state; at "ignore" kicad-cli
+    /// reports none, so items mean the file changed after kicad-cli read it.
+    /// (A project file that cannot be parsed, with an empty list, is
+    /// `an_unreadable_project_file_keeps_an_empty_count`.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reported_unconnected_items_are_kept_whatever_the_file_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        let item = r#"{"type":"unconnected_items","severity":"error","description":"Missing connection between items","items":[]}"#;
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+                 shift\n    printf '%s' '{{\"violations\":[],\"unconnected_items\":[{item}],\"schematic_parity\":[]}}' > \"$1\"\n  \
+                 fi\n  shift\ndone\nexit 0\n"
+            ),
+            "",
+        );
+        std::fs::write(&project, IGNORE).unwrap();
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(1));
+        assert!(report.unconnected_items_diagnostic.is_none());
+        std::fs::write(&project, "{ truncated").unwrap();
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(1));
+    }
+
+    /// An empty list with a project file that cannot be parsed stays a count
+    /// of 0: kicad-cli then used its default severities and ran the check
+    /// (measured on kicad-cli 10.0.8 with a truncated file). Reporting it as
+    /// unchecked would be right only if a read before or after the run said
+    /// "ignore".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_project_file_keeps_an_empty_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{ truncated").unwrap();
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+             shift\n    printf '%s' '{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}' > \"$1\"\n  \
+             fi\n  shift\ndone\nexit 0\n",
+            "",
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(0));
+        assert!(report.unconnected_items_diagnostic.is_none());
+    }
+
+    /// The circuit issues readiness and the design review share: an ignored
+    /// `tracks_crossing` (the only report of a track joining a track of
+    /// another net, measured) or `clearance` (a clearance at distance 0 is a
+    /// short) is named; an ignored tolerance check is not. Leaving
+    /// `missing_courtyard` out is right because a missing courtyard does not
+    /// change which copper is joined; it would be wrong for a check that
+    /// reports copper of two nets touching.
+    #[test]
+    fn circuit_issues_name_checks_that_can_hide_a_short() {
+        let mut report = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        let ignore = |keys: &[&str]| {
+            Some(
+                keys.iter()
+                    .map(|key| IgnoredCheck {
+                        key: key.to_string(),
+                        description: String::new(),
+                    })
+                    .collect(),
+            )
+        };
+        report.ignored_checks = ignore(&["tracks_crossing", "clearance", "missing_courtyard"]);
+        let issues = report.circuit_issues();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            issues[0].0.contains("clearance, tracks_crossing"),
+            "{issues:?}"
+        );
+        assert!(!issues[0].0.contains("missing_courtyard"));
+        report.ignored_checks = ignore(&["missing_courtyard"]);
+        assert!(report.circuit_issues().is_empty());
+        // An open clearance finding at warning is a tolerance, not named.
+        report.violations.push(DrcViolation {
+            severity: "warning".into(),
+            description: String::new(),
+            rule: "clearance".into(),
+            pos: None,
+            items: Vec::new(),
+            exclusion_comment: None,
+            excluded_from: None,
+        });
+        assert!(report.circuit_issues().is_empty());
+        // A pin without a pad gets its own exit, not the net tie.
+        report.violations[0].rule = "net_conflict".into();
+        let issues = report.circuit_issues();
+        assert!(
+            issues[0].1.contains("pins and the footprint's pads agree"),
+            "{issues:?}"
+        );
+        assert!(!issues[0].1.contains("net tie"), "{issues:?}");
+    }
+
+    /// kicad-cli's list of skipped checks is kept, so a zero in one of them
+    /// is reported as not checked rather than read as clean.
+    #[test]
+    fn ignored_checks_are_kept_from_the_report() {
+        let raw = serde_json::json!({
+            "violations": [],
+            "ignored_checks": [
+                {"key": "missing_courtyard", "description": "Footprint has no courtyard defined"},
+                {"key": "net_conflict", "description": "Net conflict"}
+            ]
+        });
+        let report = parse_drc_report(&raw).unwrap();
+        let keys: Vec<_> = report
+            .ignored_checks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|check| check.key.as_str())
+            .collect();
+        assert_eq!(keys, ["missing_courtyard", "net_conflict"]);
+        let without = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        assert!(without.ignored_checks.is_none());
+    }
+
+    /// The fallback for a report without a list of skipped checks: KiCad's
+    /// default ignores are added, and a non-string severity, which kicad-cli
+    /// applies only in part, makes the list unknown rather than wrong.
+    #[tokio::test]
+    async fn the_project_file_fallback_matches_kicad_defaults_or_says_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p.kicad_pro");
+        let keys = |checks: Option<Vec<IgnoredCheck>>| {
+            checks.map(|c| c.into_iter().map(|check| check.key).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            keys(project_ignored_checks(&project).await).map(|k| k.len()),
+            Some(5)
+        );
+        std::fs::write(
+            &project,
+            r#"{"board":{"design_settings":{"rule_severities":{"missing_courtyard":"error","net_conflict":"ignore"}}}}"#,
+        )
+        .unwrap();
+        let listed = keys(project_ignored_checks(&project).await).unwrap();
+        assert!(listed.contains(&"net_conflict".to_string()));
+        assert!(
+            !listed.contains(&"missing_courtyard".to_string()),
+            "{listed:?}"
+        );
+        assert_eq!(listed.len(), 5);
+        std::fs::write(
+            &project,
+            r#"{"board":{"design_settings":{"rule_severities":{"shorting_items":null}}}}"#,
+        )
+        .unwrap();
+        assert!(project_ignored_checks(&project).await.is_none());
+        // A report list with a malformed entry is not trusted; repeats are merged.
+        let raw = serde_json::json!({"violations": [], "ignored_checks": [{"description": "x"}]});
+        assert!(parse_drc_report(&raw).unwrap().ignored_checks.is_none());
+        let raw =
+            serde_json::json!({"violations": [], "ignored_checks": [{"key": "a"}, {"key": "a"}]});
+        assert_eq!(
+            parse_drc_report(&raw)
+                .unwrap()
+                .ignored_checks
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Excluded findings come marked `"excluded": true` with the user's
+    /// comment (kicad-cli 10.0.8 with `--severity-exclusions`); they are kept
+    /// out of every other list, so those counts are the open findings, and
+    /// listed with their comment.
+    #[test]
+    fn excluded_findings_are_split_out_with_their_comment() {
+        let raw = serde_json::json!({
+            "violations": [
+                {"type": "clearance", "severity": "error", "description": "open", "items": []},
+                {"type": "clearance", "severity": "error", "description": "waived",
+                 "excluded": true, "comment": "checked by hand", "items": []}
+            ],
+            "unconnected_items": [
+                {"type": "unconnected_items", "severity": "error",
+                 "description": "Missing connection between items", "items": []},
+                {"type": "unconnected_items", "severity": "error",
+                 "description": "Missing connection between items",
+                 "excluded": true, "comment": "test pad", "items": []}
+            ],
+            "schematic_parity": []
+        });
+        let report = parse_drc_report(&raw).unwrap();
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(1));
+        assert_eq!(report.excluded.len(), 2);
+        let comments: Vec<_> = report
+            .excluded
+            .iter()
+            .map(|item| item.exclusion_comment.as_deref().unwrap())
+            .collect();
+        assert_eq!(comments, ["checked by hand", "test pad"]);
+        // All three: with `--severity-exclusions` alone kicad-cli reports
+        // only the excluded findings, so every board would look clean
+        // (measured on 10.0.8 in review 1).
+        let args = drc_args("o", false, "b");
+        for flag in [
+            "--severity-error",
+            "--severity-warning",
+            "--severity-exclusions",
+        ] {
+            assert!(args.contains(&flag), "{flag}");
+        }
+    }
+
+    /// kicad-cli takes its arguments as text. A board path that is not
+    /// valid UTF-8 is an error naming the path; it used to panic in
+    /// `run_drc`, and other exports passed an empty argument instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_that_is_not_utf8_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = noop_cli(dir.path());
+        let cli = cli.to_str().unwrap();
+        let board = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bo\xffard.kicad_pcb"));
+        let error = run_drc(cli, &board, false).await.unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        // It names the board the caller gave, not the report path made from it.
+        assert!(error.to_string().contains("ard.kicad_pcb"), "{error:#}");
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let error = export_drill(cli, &board, &out).await.unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+    }
+
     #[test]
     fn fake_cli_spawn_retries_only_executable_busy_errors() {
         let mut attempts = 0;
@@ -751,16 +2284,14 @@ async fn run_erc_with_temp_root(
             "sch",
             "erc",
             "--output",
-            out_path
-                .to_str()
-                .context("temporary ERC path is not UTF-8")?,
+            cli_arg(&out_path)?,
             "--format",
             "json",
             // kicad-cli defaults to millimetres, but the response states the
             // unit, so it is pinned here rather than inherited.
             "--units",
             "mm",
-            schematic.to_str().context("schematic path is not UTF-8")?,
+            cli_arg(schematic)?,
         ];
         run_cli(cli, &args, LONG_TIMEOUT).await?;
 
@@ -1002,31 +2533,141 @@ fn parse_item_pos(item: &serde_json::Value) -> Option<ReportPos> {
 /// KiCAD 10: `pcb drc --output <path> --format json --schematic-parity
 /// [--refill-zones] <input>`
 pub async fn run_drc(cli: &str, pcb: &Path, refill_zones: bool) -> Result<DrcReport> {
-    let out_path = pcb.with_extension("drc.json");
-    let args = drc_args(
-        out_path.to_str().unwrap(),
-        refill_zones,
-        pcb.to_str().unwrap(),
-    );
-    let output = run_cli_captured(cli, &args, LONG_TIMEOUT).await?;
+    run_drc_with(cli, pcb, refill_zones, false).await
+}
 
-    let json_str = tokio::fs::read_to_string(&out_path)
-        .await
-        .context("DRC output file not found")?;
-    let raw: serde_json::Value = serde_json::from_str(&json_str)?;
-    let _ = tokio::fs::remove_file(&out_path).await;
+/// [`run_drc`] on a private copy of a board, whose timeout error therefore
+/// says nothing about the user's project (see [`run_cli_owned`]).
+pub(crate) async fn run_drc_on_private_copy(
+    cli: &str,
+    pcb: &Path,
+    refill_zones: bool,
+) -> Result<DrcReport> {
+    run_drc_with(cli, pcb, refill_zones, true).await
+}
 
-    let mut report = parse_drc_report(&raw)?;
-    apply_parity_evidence(&mut report, &output.stderr, pcb);
+async fn run_drc_with(
+    cli: &str,
+    pcb: &Path,
+    refill_zones: bool,
+    on_private_copy: bool,
+) -> Result<DrcReport> {
+    let project_file = pcb.with_extension("kicad_pro");
+    let before = unconnected_severity(&project_file).await;
+    let (mut report, kicad_output) = run_drc_once(cli, pcb, refill_zones, on_private_copy).await?;
+    let after = unconnected_severity(&project_file).await;
+    // kicad-cli 10.0.8 lists the checks it skipped; a report without that
+    // list falls back to the project file's "ignore" settings, so that a
+    // missing list is not read as "nothing skipped".
+    if report.ignored_checks.is_none() {
+        report.ignored_checks = project_ignored_checks(&project_file).await;
+    }
+    apply_parity_evidence(&mut report, &kicad_output, pcb);
+    // An empty list from a check the project switched off is not a routed
+    // board (step 2b review 3; the SES import had this, plain DRC did not).
+    // The project file is read just before and just after the run, and the
+    // second run below is made when either read says "ignore". kicad-cli
+    // reads the file about 0.7 s after it starts (strace on vme-wren, review
+    // 3 of the waiver step), so a save in that time can change what it
+    // applies. If it applied "error", the second run finds the same items,
+    // and the project does waive them by then; if it applied "ignore", the
+    // second run gives the real count. A read that fails does not make the
+    // list unchecked: kicad-cli then used its default severities and ran
+    // the check (measured on 10.0.8 with a truncated file and with one it
+    // could not open). Only an empty list is affected: at "ignore"
+    // kicad-cli reports none.
+    let ignored = before == UnconnectedSeverity::Ignore || after == UnconnectedSeverity::Ignore;
+    if ignored && report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
+        let ignore_text = format!(
+            "{} sets the unconnected-items check to \"ignore\"",
+            project_file.display()
+        );
+        // The count kicad-cli computes with the check at "error", from a
+        // private copy of the board with the project file (that one value
+        // changed) and the custom rules file beside it. The rules matter
+        // when zones are refilled: a zone-connection rule changes what the
+        // refill connects (measured in review 1). Decided with the second
+        // opinion; see docs/development/2026-11-22-00-DRC_waived_unconnected_items.md.
+        // Checked on each call, as the contract's rule for copies asks: the
+        // second run's other findings must equal the first run's, leaving
+        // out the footprint-library checks, which differ because the copy
+        // has no footprint library table. A difference means the copy did
+        // not see what the project sees (a board or rules file saved between
+        // the runs, or a setting the copy lacks), so its count is not used.
+        let forced = forced_drc(cli, pcb, &project_file, refill_zones)
+            .await
+            .and_then(|forced| {
+                if comparable_findings(&forced) != comparable_findings(&report) {
+                    anyhow::bail!(
+                        "its other findings differ from the first run's, so the copy did not \
+                         see what the project sees"
+                    );
+                }
+                // Unconnected items the project also excludes appear only in
+                // the second run, at "error"; they join the report's
+                // excluded list, as in a project that does not ignore them.
+                let excluded: Vec<DrcViolation> = forced
+                    .excluded
+                    .into_iter()
+                    .filter(|item| item.excluded_from == Some("unconnected_items"))
+                    .collect();
+                forced
+                    .unconnected_items
+                    .map(|items| (items, excluded))
+                    .context("the second run did not report unconnected items")
+            });
+        // If kicad-cli applied "error" after all (the project was saved at
+        // "ignore" during the run), the first run already listed the excluded
+        // unconnected items. They are dropped either way: on success the
+        // second run's list replaces them, so none is counted twice; on
+        // failure the category is unchecked, and a partial list at the
+        // copy's severity would contradict that.
+        report
+            .excluded
+            .retain(|item| item.excluded_from != Some("unconnected_items"));
+        match forced {
+            Ok((mut items, excluded)) => {
+                report.excluded.extend(excluded);
+                // Both lists get the project's reporting severity, not the
+                // copy's "error".
+                for item in items.iter_mut().chain(
+                    report
+                        .excluded
+                        .iter_mut()
+                        .filter(|item| item.excluded_from == Some("unconnected_items")),
+                ) {
+                    item.severity = "warning".to_string();
+                }
+                report.unconnected_items = Some(items);
+                report.unconnected_items_waiver = Some(format!(
+                    "{ignore_text}; these items come from a second DRC run on a private copy \
+                     with the check at \"error\", and are reported as warnings the project \
+                     waives"
+                ));
+            }
+            Err(error) => {
+                report.unconnected_items = None;
+                report.unconnected_items_diagnostic = Some(format!(
+                    "{ignore_text}, so kicad-cli reports none whether or not the board is \
+                     routed; a second run with the check at \"error\" failed ({}), so \
+                     connectivity was not checked",
+                    short_error(&error)
+                ));
+            }
+        }
+    }
 
     // Ownership comes from the exact board this DRC ran on, and it is attached
     // here — the one path `run_drc` and `get_drc_violations` share — so the two
     // tools cannot report different ownership for the same violation (#413).
     //
     // A report with nothing to annotate does not pay for the board re-read and
-    // parse: a clean board is the common case, and `run_drc` is called once per
-    // candidate inside the routing loop.
-    if report.all().any(|violation| !violation.items.is_empty()) {
+    // parse: a clean board is the common case.
+    if report
+        .all()
+        .chain(report.excluded.iter())
+        .any(|violation| !violation.items.is_empty())
+    {
         match tokio::fs::read_to_string(pcb).await {
             Ok(source) => enrich_drc_items(&mut report, &source),
             Err(error) => {
@@ -1038,6 +2679,355 @@ pub async fn run_drc(cli: &str, pcb: &Path, refill_zones: bool) -> Result<DrcRep
     }
 
     Ok(report)
+}
+
+/// `error`'s outermost message, cut to one line of at most 300 characters:
+/// a kicad-cli failure carries all of kicad-cli's output, which is noise in
+/// a one-line diagnostic.
+fn short_error(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(300).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// Run kicad-cli DRC on `pcb` and parse its report; also returns kicad-cli's
+/// output, for the parity evidence.
+async fn run_drc_once(
+    cli: &str,
+    pcb: &Path,
+    refill_zones: bool,
+    on_private_copy: bool,
+) -> Result<(DrcReport, String)> {
+    let out_path = pcb.with_extension("drc.json");
+    // The board first, so an error names the path the caller gave.
+    let pcb_arg = cli_arg(pcb)?;
+    let args = drc_args(cli_arg(&out_path)?, refill_zones, pcb_arg);
+    let output = run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
+    let json_str = tokio::fs::read_to_string(&out_path)
+        .await
+        .context("DRC output file not found")?;
+    let raw: serde_json::Value = serde_json::from_str(&json_str)?;
+    let _ = tokio::fs::remove_file(&out_path).await;
+    let report = parse_drc_report(&raw)?;
+    // KiCad's reporter may write the not-run message to either stream.
+    Ok((report, format!("{}\n{}", output.stderr, output.stdout)))
+}
+
+/// The DRC report of `pcb` with the unconnected-items check at "error": DRC on a private
+/// copy of the board beside a copy of `project_file` with only that severity
+/// changed, and a copy of the board's `.kicad_dru` if there is one.
+/// kicad-cli is killed past its limit; nothing is written beside the user's
+/// board.
+async fn forced_drc(
+    cli: &str,
+    pcb: &Path,
+    project_file: &Path,
+    refill_zones: bool,
+) -> Result<DrcReport> {
+    let bytes = read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES)
+        .await?
+        .with_context(|| format!("{} is gone", project_file.display()))?;
+    let mut project = parse_project_json(&bytes)
+        .map_err(|error| anyhow::anyhow!("{} does not parse: {error}", project_file.display()))?;
+    let severities = project
+        .pointer_mut("/board/design_settings/rule_severities")
+        .and_then(serde_json::Value::as_object_mut)
+        .with_context(|| {
+            format!(
+                "{} has no board.design_settings.rule_severities object",
+                project_file.display()
+            )
+        })?;
+    severities.insert("unconnected_items".to_string(), serde_json::json!("error"));
+    let dir = tempfile::Builder::new()
+        .prefix("copperpour-drc-")
+        .tempdir()?;
+    let copy = dir
+        .path()
+        .join(pcb.file_name().context("board has no file name")?);
+    copy_regular_file(pcb, &copy, MAX_BOARD_FILE_BYTES)
+        .await?
+        .with_context(|| format!("{} is gone", pcb.display()))?;
+    tokio::fs::write(
+        copy.with_extension("kicad_pro"),
+        serde_json::to_vec(&project)?,
+    )
+    .await
+    .context("cannot write the project file for the second run")?;
+    // A rules file that exists but cannot be copied fails the second run:
+    // without it the count would not be the project's when zones are
+    // refilled.
+    let rules = pcb.with_extension("kicad_dru");
+    copy_regular_file(
+        &rules,
+        &copy.with_extension("kicad_dru"),
+        MAX_SETTINGS_FILE_BYTES,
+    )
+    .await?;
+    let (report, _) = run_drc_once(cli, &copy, refill_zones, true).await?;
+    Ok(report)
+}
+
+/// The count of each kind of DRC violation in `report`, open and excluded
+/// counted apart, leaving out the
+/// footprint-library checks (`lib_footprint_*`): a private copy without the
+/// project's footprint library table reports those differently (measured on
+/// ecc83 and video in review 3 of the waiver step), and nothing else.
+fn comparable_findings(
+    report: &DrcReport,
+) -> std::collections::BTreeMap<(bool, String, String), usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    // Open violations, and excluded ones from the same category, so an edit
+    // between the runs that adds or removes only excluded findings is seen
+    // too. Excluded unconnected items differ by design (the first run at
+    // "ignore" has none), and the copy has no schematic, so excluded parity
+    // findings are left out.
+    let excluded = report
+        .excluded
+        .iter()
+        .filter(|item| item.excluded_from == Some("violations"));
+    for (is_excluded, violation) in report
+        .violations
+        .iter()
+        .map(|v| (false, v))
+        .chain(excluded.map(|v| (true, v)))
+    {
+        if violation.rule.starts_with("lib_footprint") {
+            continue;
+        }
+        *counts
+            .entry((
+                is_excluded,
+                violation.rule.clone(),
+                violation.severity.clone(),
+            ))
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Open `path` for reading without blocking on a FIFO, and check through the
+/// open handle that it is a regular file of at most `limit` bytes, so a file
+/// replaced after a check by a FIFO or a device link cannot block or fill
+/// memory. `Ok(None)` when it does not exist.
+async fn open_regular_file(path: &Path, limit: u64) -> Result<Option<tokio::fs::File>> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .await
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > limit {
+        anyhow::bail!(
+            "{} is not a regular file of at most {limit} bytes",
+            path.display()
+        );
+    }
+    Ok(Some(file))
+}
+
+/// The contents of `path`, read as [`open_regular_file`] opens it.
+async fn read_regular_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let Some(file) = open_regular_file(path, limit).await? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// Copy `from` to `to`, opened as [`open_regular_file`] opens it. `Ok(None)`
+/// when `from` does not exist.
+async fn copy_regular_file(from: &Path, to: &Path, limit: u64) -> Result<Option<()>> {
+    let Some(file) = open_regular_file(from, limit).await? else {
+        return Ok(None);
+    };
+    let mut destination = tokio::fs::File::create(to)
+        .await
+        .with_context(|| format!("cannot create {}", to.display()))?;
+    tokio::io::copy(
+        &mut tokio::io::AsyncReadExt::take(file, limit),
+        &mut destination,
+    )
+    .await
+    .with_context(|| format!("cannot copy {}", from.display()))?;
+    Ok(Some(()))
+}
+
+/// What a project file says about the unconnected-items check.
+#[derive(Debug, PartialEq)]
+enum UnconnectedSeverity {
+    /// No project file: kicad-cli uses its defaults.
+    Absent,
+    /// The check is set to "ignore".
+    Ignore,
+    /// Set to anything else, which kicad-cli treats as reporting.
+    Reported,
+    /// The file exists but could not be read as kicad-cli reads it.
+    Unreadable(String),
+}
+
+/// Larger than any real project file or custom rules file.
+const MAX_SETTINGS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Larger than any real board file (the largest KiCad demo is 85 MB).
+const MAX_BOARD_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Read `project_file` for [`UnconnectedSeverity`]. It is read only when it
+/// is a regular file of at most 16 MB: a FIFO would block the read, and a
+/// link to a device would fill memory.
+async fn unconnected_severity(project_file: &Path) -> UnconnectedSeverity {
+    match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
+        Ok(None) => UnconnectedSeverity::Absent,
+        Err(error) => UnconnectedSeverity::Unreadable(format!("{error:#}")),
+        Ok(Some(bytes)) => match parse_project_json(&bytes) {
+            Err(error) => UnconnectedSeverity::Unreadable(error),
+            Ok(project) => {
+                if project["board"]["design_settings"]["rule_severities"]["unconnected_items"]
+                    .as_str()
+                    == Some("ignore")
+                {
+                    UnconnectedSeverity::Ignore
+                } else {
+                    UnconnectedSeverity::Reported
+                }
+            }
+        },
+    }
+}
+
+/// The checks KiCad 10.0.8 ignores when the project file sets nothing for
+/// them: measured with `rule_severities` empty, absent, or not an object
+/// (review 2 of the ignored-checks step). None is a circuit check.
+const KICAD_DEFAULT_IGNORES: [&str; 5] = [
+    "missing_courtyard",
+    "track_not_centered_on_via",
+    "tuning_profile_track_geometries",
+    "footprint_filters_mismatch",
+    "footprint_type_mismatch",
+];
+
+/// The most entries a fallback list may hold; KiCad 10.0.8 has 58 checks.
+const MAX_IGNORED_CHECKS: usize = 200;
+
+/// The checks `project_file` sets to "ignore", plus KiCad's default ignores
+/// it sets nothing for, for a kicad-cli report that does not list the checks
+/// it skipped. This is never reached with kicad-cli 10.0.8, which always
+/// writes the list. `None`, so the caller says the list is not known, when:
+/// - the file cannot be read or parsed;
+/// - a value in `rule_severities` is not a string: kicad-cli then applies the
+///   file's values only to the checks before that key in its own order
+///   (measured), which this function cannot reproduce;
+/// - there are more than [`MAX_IGNORED_CHECKS`] entries.
+///
+/// No project file gives the default ignores. The file is read once, after
+/// the run, so a save during the run can make the list disagree with what
+/// kicad-cli applied.
+async fn project_ignored_checks(project_file: &Path) -> Option<Vec<IgnoredCheck>> {
+    let default_ignore = |key: &str| IgnoredCheck {
+        key: key.to_string(),
+        description: "ignored by KiCad's default severity (kicad-cli's report did not list the \
+                      checks it skipped)"
+            .to_string(),
+    };
+    let severities = match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
+        Ok(None) => serde_json::Map::new(),
+        Err(_) => return None,
+        Ok(Some(bytes)) => {
+            let project = parse_project_json(&bytes).ok()?;
+            project["board"]["design_settings"]["rule_severities"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    if severities.values().any(|severity| !severity.is_string()) {
+        return None;
+    }
+    let mut checks: Vec<IgnoredCheck> = KICAD_DEFAULT_IGNORES
+        .iter()
+        .filter(|key| !severities.contains_key(**key))
+        .map(|key| default_ignore(key))
+        .collect();
+    checks.extend(
+        severities
+            .iter()
+            .filter(|(_, severity)| severity.as_str() == Some("ignore"))
+            .map(|(key, _)| IgnoredCheck {
+                key: key.clone(),
+                description: "set to \"ignore\" in the project file (kicad-cli's report did not \
+                              list the checks it skipped)"
+                    .to_string(),
+            }),
+    );
+    (checks.len() <= MAX_IGNORED_CHECKS).then_some(checks)
+}
+
+/// A project file parsed as kicad-cli 10.0.8 reads it: a leading UTF-8
+/// byte-order mark is skipped, and `//` and `/* */` comments are allowed (all
+/// measured: kicad-cli applied the file's settings).
+fn parse_project_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text)
+        .or_else(|_| serde_json::from_str(&without_comments(text)))
+        .map_err(|error| error.to_string())
+}
+
+/// `text` with every `//` and `/* */` comment outside a JSON string removed.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let (mut in_string, mut escaped) = (false, false);
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut previous = ' ';
+            for next in chars.by_ref() {
+                if previous == '*' && next == '/' {
+                    break;
+                }
+                previous = next;
+            }
+            out.push(' ');
+        } else {
+            if c == '"' {
+                in_string = true;
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The `kicad-cli pcb drc` argument list. Split out so a test can pin what is
@@ -1056,6 +3046,13 @@ fn drc_args<'a>(out_path: &'a str, refill_zones: bool, pcb: &'a str) -> Vec<&'a 
         "--format",
         "json",
         "--schematic-parity",
+        // Excluded findings too, marked `"excluded": true` with the user's
+        // comment, so a waiver is reported rather than hidden; errors and
+        // warnings are what kicad-cli reports without these flags (measured
+        // on 10.0.8).
+        "--severity-error",
+        "--severity-warning",
+        "--severity-exclusions",
     ];
     if refill_zones {
         args.push("--refill-zones");
@@ -1064,9 +3061,12 @@ fn drc_args<'a>(out_path: &'a str, refill_zones: bool, pcb: &'a str) -> Vec<&'a 
     args
 }
 
-/// KiCad's own statement that the parity test compared nothing. Written to
-/// stderr, with exit 0 and an empty `schematic_parity` array, whenever the
-/// board's project has no root schematic to read.
+/// KiCad's own statement that the parity test compared nothing, written to
+/// stderr with exit 0 and an empty `schematic_parity` array when the board's
+/// project has no root schematic to read. Not every KiCad release prints it:
+/// measured on kicad-cli 10.0.7 (scripts/measure_parity_stderr.sh), a board
+/// with no root schematic beside it gives exit 0, an empty array and no
+/// message. [`apply_parity_evidence`] therefore also checks for the file.
 const PARITY_NOT_RUN: &str = "Failed to fetch schematic netlist for parity tests";
 
 /// The schematic kicad-cli's parity test reads: the root of the board's own
@@ -1085,29 +3085,56 @@ fn parity_root_schematic(pcb: &Path) -> std::path::PathBuf {
 /// Turn kicad-cli's "nothing to compare" back into "not checked".
 ///
 /// With `--schematic-parity` and no root schematic for the board's project,
-/// kicad-cli exits 0, prints [`PARITY_NOT_RUN`] to stderr, and writes
-/// `"schematic_parity": []` — the same silent zero #245 removed from Konnect's
-/// side, now produced by KiCad. KiCad's own statement is the signal, not a
-/// filesystem guess; the expected root path only names what was missing.
+/// kicad-cli exits 0, writes `"schematic_parity": []` and, in some releases,
+/// prints [`PARITY_NOT_RUN`] — the same unchecked result reported as zero that
+/// #245 removed from Copperpour's side (then Konnect), now produced by KiCad. KiCad's own statement is the signal, not a
+/// filesystem guess when KiCad reports failure; an absent exact root is also
+/// sufficient to withhold an empty result when KiCad stays silent.
 ///
 /// A **non-empty** array is KiCad's evidence and is kept whatever stderr or
 /// the filesystem say: findings cannot be un-found by a lookup failing.
-fn apply_parity_evidence(report: &mut DrcReport, stderr: &str, pcb: &Path) {
+///
+/// `kicad_output` is kicad-cli's stderr and stdout together.
+///
+/// Measured on kicad-cli 10.0.7 (scripts/measure_parity_stderr.sh): a board
+/// with no root schematic beside it gives exit 0, an empty array and no
+/// message, so the file check below is what catches it. A root that exists
+/// but cannot be used (empty, unparsable, truncated, unreadable, or a
+/// directory) makes kicad-cli exit 255 with no report at all, so that state
+/// never reaches this function on 10.0.7.
+///
+/// Only `<board stem>.kicad_sch` counts as the root. A project whose root is
+/// a legacy `.sch` file is reported as not checked even if KiCad compared it:
+/// the result is withheld, never invented.
+///
+/// The file is checked once. A root created after kicad-cli finished but
+/// before this check would turn KiCad's silent "not compared" into a checked
+/// zero; that cannot be closed without KiCad stating what it compared.
+fn apply_parity_evidence(report: &mut DrcReport, kicad_output: &str, pcb: &Path) {
     let Some(parity) = report.schematic_parity.as_ref() else {
         return;
     };
-    if !parity.is_empty() || !stderr.contains(PARITY_NOT_RUN) {
+    let expected = parity_root_schematic(pcb);
+    let root_present = expected.is_file();
+    let native_not_run = kicad_output.contains(PARITY_NOT_RUN);
+    // A missing root cannot be positive parity evidence, even when KiCad
+    // prints nothing.
+    if !parity.is_empty() || (!native_not_run && root_present) {
         return;
     }
-    let expected = parity_root_schematic(pcb);
-    let root_state = if expected.is_file() {
+    let root_state = if root_present {
         "which exists but could not be read for parity"
     } else {
         "which does not exist"
     };
     report.schematic_parity = None;
+    let reason = if native_not_run {
+        format!("kicad-cli reported \"{PARITY_NOT_RUN}\"")
+    } else {
+        "the expected root schematic is unavailable".to_string()
+    };
     report.schematic_parity_diagnostic = Some(format!(
-        "kicad-cli reported \"{PARITY_NOT_RUN}\" for {}: the parity test reads the project's root \
+        "{reason} for {}: the parity test reads the project's root \
          schematic {} ({root_state}), so the empty parity result it wrote is not a checked zero",
         pcb.display(),
         expected.display()
@@ -1148,40 +3175,78 @@ fn enrich_drc_items(report: &mut DrcReport, board_source: &str) {
 /// Split out so it can be tested against a real `kicad-cli` report without
 /// running kicad-cli.
 fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
-    fn category(raw: &serde_json::Value, key: &str) -> Option<Vec<DrcViolation>> {
-        Some(
-            raw.get(key)?
-                .as_array()?
-                .iter()
-                .map(|v| {
-                    let items: Vec<ReportItem> = v["items"]
-                        .as_array()
-                        .map(|items| items.iter().map(parse_report_item).collect())
-                        .unwrap_or_default();
-                    DrcViolation {
-                        severity: v["severity"].as_str().unwrap_or("error").to_string(),
-                        description: v["description"].as_str().unwrap_or("").to_string(),
-                        rule: v["type"].as_str().unwrap_or("").to_string(),
-                        // The position lives on each involved item; a violation
-                        // has no `pos` of its own.
-                        pos: items.iter().find_map(|item| item.pos),
-                        items,
-                    }
-                })
-                .collect(),
-        )
+    fn violation(v: &serde_json::Value) -> DrcViolation {
+        let items: Vec<ReportItem> = v["items"]
+            .as_array()
+            .map(|items| items.iter().map(parse_report_item).collect())
+            .unwrap_or_default();
+        DrcViolation {
+            severity: v["severity"].as_str().unwrap_or("error").to_string(),
+            description: v["description"].as_str().unwrap_or("").to_string(),
+            rule: v["type"].as_str().unwrap_or("").to_string(),
+            // The position lives on each involved item; a violation
+            // has no `pos` of its own.
+            pos: items.iter().find_map(|item| item.pos),
+            items,
+            // kicad-cli writes "" for an exclusion without a comment; that
+            // is stored as no comment, so every output gives null.
+            exclusion_comment: v["comment"]
+                .as_str()
+                .filter(|comment| !comment.is_empty())
+                .map(str::to_string),
+            excluded_from: None,
+        }
     }
+    let mut excluded = Vec::new();
+    // `"excluded"` counts only as the boolean true kicad-cli writes; any
+    // other value leaves the finding open, which errs toward counting it.
+    let mut category = |key: &'static str| -> Option<Vec<DrcViolation>> {
+        let mut open = Vec::new();
+        for v in raw.get(key)?.as_array()? {
+            let mut finding = violation(v);
+            if v["excluded"].as_bool() == Some(true) {
+                finding.excluded_from = Some(key);
+                excluded.push(finding);
+            } else {
+                open.push(finding);
+            }
+        }
+        Some(open)
+    };
 
+    // A report without this key is not a DRC report. Defaulting it to an
+    // empty list would render as a clean board, which is the failure mode
+    // this whole change exists to remove.
+    let violations = category("violations")
+        .context("DRC report has no 'violations' array; kicad-cli did not produce a report")?;
+    let unconnected_items = category("unconnected_items");
+    let schematic_parity = category("schematic_parity");
     Ok(DrcReport {
-        // A report without this key is not a DRC report. Defaulting it to an
-        // empty list would render as a clean board, which is the failure mode
-        // this whole change exists to remove.
-        violations: category(raw, "violations")
-            .context("DRC report has no 'violations' array; kicad-cli did not produce a report")?,
-        unconnected_items: category(raw, "unconnected_items"),
-        schematic_parity: category(raw, "schematic_parity"),
+        violations,
+        unconnected_items,
+        schematic_parity,
         ownership_diagnostic: None,
         schematic_parity_diagnostic: None,
+        unconnected_items_diagnostic: None,
+        unconnected_items_waiver: None,
+        excluded,
+        // A list with an entry that has no string key is not trusted as
+        // the whole list: `None`, so the runner falls back to the project
+        // file. Repeated keys are listed once.
+        ignored_checks: raw.get("ignored_checks").and_then(|checks| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut list = Vec::new();
+            for check in checks.as_array()? {
+                let key = check["key"].as_str()?;
+                if seen.insert(key.to_string()) {
+                    list.push(IgnoredCheck {
+                        key: key.to_string(),
+                        description: check["description"].as_str().unwrap_or("").to_string(),
+                    });
+                }
+            }
+            Some(list)
+        }),
     })
 }
 
@@ -1219,11 +3284,7 @@ pub async fn export_schematic_svg(
     options: &SchematicSvgOptions<'_>,
 ) -> Result<PathBuf> {
     let staging = export_staging_dir(output_dir)?;
-    let args = schematic_svg_args(
-        staging.path().to_str().unwrap(),
-        schematic.to_str().unwrap(),
-        options,
-    );
+    let args = schematic_svg_args(cli_arg(staging.path())?, cli_arg(schematic)?, options);
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     let stem = schematic.file_stem().unwrap_or_default().to_string_lossy();
     let staged_root = staging.path().join(format!("{}.svg", stem));
@@ -1287,11 +3348,7 @@ pub async fn export_schematic_pdf(
             .file_name()
             .context("schematic PDF output has no file name")?,
     );
-    let args = schematic_pdf_args(
-        staged.to_str().unwrap(),
-        schematic.to_str().unwrap(),
-        options,
-    );
+    let args = schematic_pdf_args(cli_arg(&staged)?, cli_arg(schematic)?, options);
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     publish_verified_file(&staged, output, "schematic PDF").await?;
     Ok(())
@@ -1396,8 +3453,8 @@ async fn export_bom_with_options(
         .path()
         .join(output.file_name().context("BOM output has no file name")?);
     let args = bom_args_with_ref_range_delimiter(
-        staged.to_str().unwrap_or(""),
-        schematic.to_str().unwrap_or(""),
+        cli_arg(&staged)?,
+        cli_arg(schematic)?,
         options,
         ref_range_delimiter,
     );
@@ -1413,6 +3470,27 @@ pub async fn export_netlist(
     schematic: &Path,
     output: &Path,
     format: &str,
+) -> Result<()> {
+    export_netlist_with(cli, schematic, output, format, false).await
+}
+
+/// [`export_netlist`] on a private copy of a project, whose timeout error
+/// therefore says nothing about the user's project (see [`run_cli_owned`]).
+pub(crate) async fn export_netlist_on_private_copy(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+) -> Result<()> {
+    export_netlist_with(cli, schematic, output, format, true).await
+}
+
+async fn export_netlist_with(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+    on_private_copy: bool,
 ) -> Result<()> {
     // Map friendly names to v10 format values
     let lower = format.to_lowercase();
@@ -1431,13 +3509,52 @@ pub async fn export_netlist(
         "export",
         "netlist",
         "--output",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         "--format",
         v10_format,
-        schematic.to_str().unwrap(),
+        cli_arg(schematic)?,
     ];
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
     Ok(())
+}
+
+/// Both netlists of one schematic, as `kicad-cli` wrote them.
+pub(crate) struct SimulationNetlists {
+    pub spice: String,
+    pub kicad: String,
+}
+
+/// Export a snapshot's KiCad-format and SPICE netlists into `directory`.
+///
+/// Any nonzero exit fails: KiCad exits 2 after a library problem but still
+/// writes a file. The SPICE export runs last, and its caller must read any
+/// includes at once, because it can wipe KiCad's per-user IBIS cache.
+pub(crate) async fn export_simulation_netlists(
+    cli: &str,
+    schematic: &Path,
+    directory: &Path,
+    timeout_dur: Duration,
+) -> Result<SimulationNetlists> {
+    let kicad = directory.join("netlist.net");
+    let spice = directory.join("netlist.cir");
+    for (format, output) in [("kicadsexpr", &kicad), ("spice", &spice)] {
+        let args = [
+            "sch",
+            "export",
+            "netlist",
+            "--output",
+            cli_arg(output)?,
+            "--format",
+            format,
+            cli_arg(schematic)?,
+        ];
+        run_cli_owned(cli, &args, timeout_dur, true).await?;
+        verify_nonempty_file(output, "Netlist").await?;
+    }
+    Ok(SimulationNetlists {
+        spice: tokio::fs::read_to_string(&spice).await?,
+        kicad: tokio::fs::read_to_string(&kicad).await?,
+    })
 }
 
 // ─── PCB Export ──────────────────────────────────────────────────────────────
@@ -1462,14 +3579,23 @@ pub async fn export_gerber(
     output_dir: &Path,
     layers: &[&str],
 ) -> Result<Vec<PathBuf>> {
+    export_gerber_with(cli, pcb, output_dir, layers, CliRun::ON_PROJECT).await
+}
+
+/// [`export_gerber`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
+/// only for a board that is a private copy, since it changes what a timeout
+/// error says about the user's project.
+pub(crate) async fn export_gerber_with(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    layers: &[&str],
+    run: CliRun,
+) -> Result<Vec<PathBuf>> {
     let staging = export_staging_dir(output_dir)?;
     let layers_csv = layers.join(",");
-    let args = gerber_args(
-        staging.path().to_str().unwrap_or(""),
-        pcb.to_str().unwrap_or(""),
-        &layers_csv,
-    );
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    let args = gerber_args(cli_arg(staging.path())?, cli_arg(pcb)?, &layers_csv);
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
 
     let board_stem = pcb.file_stem().unwrap_or_default().to_string_lossy();
     let mut files = Vec::new();
@@ -1561,10 +3687,22 @@ async fn drill_files_in(dir: &Path) -> Vec<PathBuf> {
 ///
 /// Returns the `.drl` files produced, sorted.
 pub async fn export_drill(cli: &str, pcb: &Path, output_dir: &Path) -> Result<Vec<PathBuf>> {
+    export_drill_with(cli, pcb, output_dir, CliRun::ON_PROJECT).await
+}
+
+/// [`export_drill`] with the run the caller chooses: [`CliRun::ON_PRIVATE_COPY`]
+/// only for a board that is a private copy, since it changes what a timeout
+/// error says about the user's project.
+pub(crate) async fn export_drill_with(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    run: CliRun,
+) -> Result<Vec<PathBuf>> {
     let staging = export_staging_dir(output_dir)?;
-    let dir_arg = drill_output_dir_arg(staging.path().to_str().unwrap_or(""));
-    let args = drill_args(&dir_arg, pcb.to_str().unwrap_or(""));
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    let dir_arg = drill_output_dir_arg(cli_arg(staging.path())?);
+    let args = drill_args(&dir_arg, cli_arg(pcb)?);
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
     let files = drill_files_in(staging.path()).await;
     if files.is_empty() {
         anyhow::bail!(
@@ -1624,10 +3762,10 @@ pub async fn export_pdf(
     );
     let args = single_file_pcb_export_args(
         "pdf",
-        staged.to_str().unwrap(),
+        cli_arg(&staged)?,
         layers,
         black_and_white,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     )?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_cli(cli, &args, LONG_TIMEOUT).await?;
@@ -1646,10 +3784,10 @@ pub async fn export_svg_pcb(
 ) -> Result<()> {
     let args = single_file_pcb_export_args(
         "svg",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         layers,
         black_and_white,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     )?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_cli(cli, &args, LONG_TIMEOUT).await?;
@@ -1695,12 +3833,7 @@ pub async fn export_3d(
     format: &str,
     include_unspecified: bool,
 ) -> Result<()> {
-    let args = export_3d_args(
-        pcb.to_str().unwrap(),
-        output.to_str().unwrap(),
-        format,
-        include_unspecified,
-    )?;
+    let args = export_3d_args(cli_arg(pcb)?, cli_arg(output)?, format, include_unspecified)?;
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
 }
@@ -1745,13 +3878,24 @@ pub async fn export_position_file(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, false).await
+    export_position_file_with_options(
+        cli,
+        pcb,
+        output,
+        format,
+        units,
+        side,
+        false,
+        CliRun::ON_PROJECT,
+    )
+    .await
 }
 
 /// Export a position file while asking KiCad to omit DNP footprints. Kept
 /// crate-private because this policy is currently specific to matched vendor
-/// assembly packages.
-pub(crate) async fn export_position_file_excluding_dnp(
+/// assembly packages, whose board is always a private copy (the JLCPCB
+/// snapshot).
+pub(crate) async fn export_position_file_excluding_dnp_on_private_copy(
     cli: &str,
     pcb: &Path,
     output: &Path,
@@ -1759,9 +3903,20 @@ pub(crate) async fn export_position_file_excluding_dnp(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, true).await
+    export_position_file_with_options(
+        cli,
+        pcb,
+        output,
+        format,
+        units,
+        side,
+        true,
+        CliRun::ON_PRIVATE_COPY,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn export_position_file_with_options(
     cli: &str,
     pcb: &Path,
@@ -1770,6 +3925,7 @@ async fn export_position_file_with_options(
     units: &str,
     side: &str,
     exclude_dnp: bool,
+    run: CliRun,
 ) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging.path().join(
@@ -1778,14 +3934,14 @@ async fn export_position_file_with_options(
             .context("position output has no file name")?,
     );
     let args = position_args(
-        staged.to_str().unwrap_or(""),
-        pcb.to_str().unwrap_or(""),
+        cli_arg(&staged)?,
+        cli_arg(pcb)?,
         format,
         units,
         side,
         exclude_dnp,
     );
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    run_cli_owned(cli, &args, run.limit(), run.on_private_copy).await?;
     publish_verified_file(&staged, output, "position file").await?;
     Ok(())
 }
@@ -1797,8 +3953,8 @@ pub async fn export_ipcd356(cli: &str, pcb: &Path, output: &Path) -> Result<()> 
         "export",
         "ipcd356",
         "--output",
-        output.to_str().unwrap(),
-        pcb.to_str().unwrap(),
+        cli_arg(output)?,
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -1848,10 +4004,12 @@ pub(crate) async fn upgrade_legacy_footprint(
         "fp",
         "upgrade",
         "--output",
-        output.to_str().context("staging path is not UTF-8")?,
-        input.to_str().context("staging path is not UTF-8")?,
+        cli_arg(&output)?,
+        cli_arg(&input)?,
     ];
-    run_cli(cli, &args, Duration::from_secs(60)).await?;
+    // The input and output are in a private temporary folder with no
+    // project, so a kill past the limit leaves nothing in the user's files.
+    run_cli_owned(cli, &args, Duration::from_secs(60), true).await?;
     let mut upgraded = std::fs::read_dir(&output)
         .with_context(|| "kicad-cli fp upgrade reported success but wrote no output directory")?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -1872,6 +4030,32 @@ pub(crate) async fn upgrade_legacy_footprint(
     Ok(text)
 }
 
+/// KiCAD 10: `pcb upgrade --force <board>`, which loads the board and saves it
+/// in place through KiCad's own reader and writer, whatever its version
+/// (`PCBNEW_JOBS_HANDLER::JobUpgrade`).
+pub(crate) async fn resave_board(cli: &str, board: &Path) -> Result<()> {
+    let board = cli_arg(board)?;
+    // The callers pass a private copy, so a kill past the limit leaves its
+    // lock file and partial output out of the user's project. kicad-cli is
+    // waited for after the kill; otherwise it keeps the copy open, and on
+    // Windows its temporary folder cannot be removed. 120 s: the 85 MB jetson-agx-thor-baseboard demo
+    // re-saves in 6.2 s and 6.9 s in two runs (KiCad 10.0.7, measured 2026-11-01).
+    run_cli_owned(
+        cli,
+        &["pcb", "upgrade", "--force", board],
+        RESAVE_TIMEOUT,
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`RESAVE_TIMEOUT`] in seconds, for messages.
+pub(crate) const RESAVE_TIMEOUT_SECS: u64 = RESAVE_TIMEOUT.as_secs();
+
+/// Limit for [`resave_board`].
+const RESAVE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// KiCAD 10: `pcb export dxf --output <dir> [--layers <csv>] --mode-multi <input>`
 ///
 /// `--layers` takes a single comma-separated value, the same as every PCB
@@ -1879,8 +4063,8 @@ pub(crate) async fn upgrade_legacy_footprint(
 /// KiCAD 10 rejects — #250). DXF differs in output shape only: one file per
 /// requested layer is written into `output_dir` (verified against KiCAD 10.0).
 pub async fn export_dxf(cli: &str, pcb: &Path, output_dir: &Path, layers: &[&str]) -> Result<()> {
-    let output_str = output_dir.to_str().unwrap();
-    let pcb_str = pcb.to_str().unwrap();
+    let output_str = cli_arg(output_dir)?;
+    let pcb_str = cli_arg(pcb)?;
     let layers_csv = layers.join(",");
 
     let mut args: Vec<&str> = vec!["pcb", "export", "dxf", "--output", output_str];
@@ -1902,8 +4086,8 @@ pub async fn export_gencad(cli: &str, pcb: &Path, output: &Path) -> Result<()> {
         "export",
         "gencad",
         "--output",
-        output.to_str().unwrap(),
-        pcb.to_str().unwrap(),
+        cli_arg(output)?,
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -1917,8 +4101,8 @@ pub async fn export_ipc2581(
     units: &str,
     compress: bool,
 ) -> Result<()> {
-    let output_str = output.to_str().unwrap();
-    let pcb_str = pcb.to_str().unwrap();
+    let output_str = cli_arg(output)?;
+    let pcb_str = cli_arg(pcb)?;
 
     let mut args: Vec<&str> = vec![
         "pcb", "export", "ipc2581", "--output", output_str, "--units", units,
@@ -1946,12 +4130,12 @@ pub async fn export_odb(
         "export",
         "odb",
         "--output",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         "--units",
         units,
         "--compression",
         compression,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -1986,12 +4170,12 @@ pub async fn render_pcb_png(
         "pcb",
         "render",
         "--output",
-        output.to_str().unwrap(),
+        cli_arg(output)?,
         "--width",
         &width_str,
         "--height",
         &height_str,
-        pcb.to_str().unwrap(),
+        cli_arg(pcb)?,
     ];
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     Ok(())
@@ -2377,15 +4561,110 @@ mod drc_parse_tests {
         assert!(!report.missing_categories().contains(&"schematic_parity"));
     }
 
-    /// No statement from KiCad and an empty array is a real checked zero.
+    /// Silence only permits a checked zero when the exact root is present.
     #[test]
-    fn a_silent_empty_parity_array_is_a_checked_zero() {
+    fn a_silent_empty_parity_array_with_its_root_present_is_a_checked_zero() {
         let mut report = parse_drc_report(&real_report()).unwrap();
 
-        apply_parity_evidence(&mut report, "", Path::new("/somewhere/board.kicad_pcb"));
+        let tmp = tempfile::tempdir().unwrap();
+        let pcb = tmp.path().join("board.kicad_pcb");
+        std::fs::write(pcb.with_extension("kicad_sch"), "(kicad_sch)").unwrap();
+        apply_parity_evidence(&mut report, "", &pcb);
 
         assert_eq!(report.schematic_parity.as_ref().map(Vec::len), Some(0));
         assert!(report.schematic_parity_diagnostic.is_none());
+    }
+
+    /// KiCad's reporter may write the not-run message to stdout instead of
+    /// stderr. `run_drc` must recognise it there too, even with a root
+    /// schematic beside the board (where the file check alone would accept
+    /// the empty array as a checked zero).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_not_run_message_on_stdout_also_withholds_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pcb = tmp.path().join("board.kicad_pcb");
+        std::fs::write(&pcb, "(kicad_pcb)").unwrap();
+        std::fs::write(pcb.with_extension("kicad_sch"), "(kicad_sch)").unwrap();
+        let prepared = tmp.path().join("prepared.json");
+        std::fs::write(&prepared, real_report().to_string()).unwrap();
+        let cli = test_support::write_script(
+            tmp.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+                 shift\n    cp \"{}\" \"$1\"\n  fi\n  shift\ndone\nprintf '%s\\n' \"{PARITY_NOT_RUN}\"\nexit 0\n",
+                prepared.display()
+            ),
+            "@echo off\r\nexit /b 1\r\n",
+        );
+
+        let report = run_drc(cli.to_str().unwrap(), &pcb, false).await.unwrap();
+
+        assert!(report.schematic_parity.is_none(), "{report:?}");
+        let reason = report.schematic_parity_diagnostic.as_deref().unwrap();
+        assert!(reason.contains(PARITY_NOT_RUN), "{reason}");
+    }
+
+    /// Native 10.0.7 also emits [] without a diagnostic for a missing root.
+    #[test]
+    fn a_silent_empty_parity_array_without_root_stays_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pcb = tmp.path().join("board.kicad_pcb");
+        let mut report = parse_drc_report(&real_report()).unwrap();
+        apply_parity_evidence(&mut report, "", &pcb);
+        assert!(report.schematic_parity.is_none());
+        let reason = report.schematic_parity_diagnostic.as_deref().unwrap();
+        assert!(reason.contains("root schematic is unavailable"), "{reason}");
+        assert!(reason.contains("does not exist"), "{reason}");
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(2));
+        assert_eq!(report.violations.len(), 2);
+    }
+
+    /// Bounded live CLI acceptance. Does not exercise SES import/undo or IPC.
+    ///
+    /// The fixture boards are not in this repository: they were made by the
+    /// contributor (halthinks, 2026-10-20) and kept outside it. To run, set
+    /// `KONNECT_NATIVE_FIXTURES` to a directory holding the subdirectories
+    /// named below, each with a `fixture.kicad_pcb`, and `KONNECT_NATIVE_CLI`
+    /// to kicad-cli 10.0.7. The `KONNECT_` prefix matches the other live-test
+    /// variables (`KONNECT_LIVE_*`).
+    #[tokio::test]
+    #[ignore = "requires KiCad 10.0.7 and retained independent native fixtures"]
+    async fn native_independent_drc_controls() {
+        let root = PathBuf::from(
+            std::env::var("KONNECT_NATIVE_FIXTURES")
+                .expect("set KONNECT_NATIVE_FIXTURES to the native fixture directory"),
+        );
+        let cli = std::env::var("KONNECT_NATIVE_CLI")
+            .expect("set KONNECT_NATIVE_CLI to a kicad-cli 10.0.7 executable");
+        for case in ["mechanical-positive", "routed-probes"] {
+            let report = run_drc(&cli, &root.join(case).join("fixture.kicad_pcb"), false)
+                .await
+                .unwrap();
+            assert!(report.missing_categories().is_empty(), "{case}: {report:?}");
+            assert!(report.all().next().is_none(), "{case}: {report:?}");
+        }
+        let report = run_drc(
+            &cli,
+            &root.join("unconnected-probes/fixture.kicad_pcb"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(1));
+        assert!(report.violations.is_empty());
+        let report = run_drc(&cli, &root.join("parity-mismatch/fixture.kicad_pcb"), false)
+            .await
+            .unwrap();
+        assert!(!report.schematic_parity.as_ref().unwrap().is_empty());
+        for case in ["missing-schematic", "missing-project-and-schematic"] {
+            let report = run_drc(&cli, &root.join(case).join("fixture.kicad_pcb"), false)
+                .await
+                .unwrap();
+            assert!(report.schematic_parity.is_none(), "{case}: {report:?}");
+            assert!(report.schematic_parity_diagnostic.is_some());
+        }
     }
 
     /// A kicad-cli that never reported the category stays "not reported" and
@@ -2424,6 +4703,175 @@ mod drc_parse_tests {
             !root.is_file(),
             "another project's root is not this board's"
         );
+    }
+
+    /// The ecc83 demo with every track removed, so kicad-cli reports its
+    /// unconnected items at "error". With the project set to "ignore", the
+    /// runner reports the same count from its second run, as waived
+    /// warnings, and the project folder gains no file from that run.
+    ///
+    ///     KICAD_DEMOS=... cargo test -p copperpour-core --lib drc_parse_tests::live -- --ignored
+    #[tokio::test]
+    #[ignore = "needs a real kicad-cli and the bundled KiCad demos"]
+    async fn live_waived_unconnected_items_are_counted() {
+        let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".to_string());
+        let demos = std::env::var("KICAD_DEMOS")
+            .unwrap_or_else(|_| "C:/KiCad/10.0/share/kicad/demos".to_string());
+        let demo = Path::new(&demos).join("ecc83");
+        let tmp = tempfile::tempdir().unwrap();
+        let board = tmp.path().join("ecc83-pp.kicad_pcb");
+        // Every top-level `(segment …)` form removed, by parenthesis depth.
+        let text = std::fs::read_to_string(demo.join("ecc83-pp.kicad_pcb")).unwrap();
+        let mut kept = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("(segment") {
+            kept.push_str(&rest[..at]);
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (index, byte) in rest.bytes().enumerate().skip(at) {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = index + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &rest[end..];
+        }
+        kept.push_str(rest);
+        std::fs::write(&board, kept).unwrap();
+        let pro = std::fs::read_to_string(demo.join("ecc83-pp.kicad_pro")).unwrap();
+        let mut project: serde_json::Value = serde_json::from_str(&pro).unwrap();
+        let set = |project: &mut serde_json::Value, severity: &str| {
+            project["board"]["design_settings"]["rule_severities"]["unconnected_items"] =
+                serde_json::json!(severity);
+        };
+        set(&mut project, "error");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &board, false).await.unwrap();
+        let expected = at_error.unconnected_items.as_ref().unwrap().len();
+        assert!(expected > 0, "the stripped board has unrouted connections");
+
+        set(&mut project, "ignore");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let before: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let waived = run_drc(&cli, &board, false).await.unwrap();
+        let items = waived
+            .unconnected_items
+            .as_ref()
+            .expect("a count from the second run");
+        assert_eq!(items.len(), expected);
+        assert!(items.iter().all(|item| item.severity == "warning"));
+        assert!(waived.unconnected_items_waiver.is_some());
+        let after: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "the second run wrote beside the board"
+        );
+
+        // The routed board with a rule that stops zones connecting to pads,
+        // checked with zones refilled: the rules file must reach the second
+        // run (6 against 0 without it, measured in review 1).
+        let routed = tmp.path().join("routed");
+        std::fs::create_dir(&routed).unwrap();
+        let board = routed.join("ecc83-pp.kicad_pcb");
+        std::fs::copy(demo.join("ecc83-pp.kicad_pcb"), &board).unwrap();
+        std::fs::write(
+            board.with_extension("kicad_dru"),
+            r#"(version 1)
+(rule no_pad_zones (constraint zone_connection none) (condition "A.Type == 'Pad'"))
+"#,
+        )
+        .unwrap();
+        set(&mut project, "error");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &board, true).await.unwrap();
+        let expected = at_error.unconnected_items.as_ref().unwrap().len();
+        assert!(
+            expected > 0,
+            "the rule leaves pads unconnected after the refill"
+        );
+        set(&mut project, "ignore");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let waived = run_drc(&cli, &board, true).await.unwrap();
+        assert_eq!(
+            waived.unconnected_items.as_ref().map(Vec::len),
+            Some(expected)
+        );
+
+        // Three of the stripped board's items listed in the project's DRC
+        // exclusions, with a comment, in KiCad's form ([key, comment]): they
+        // are reported apart, and the open count drops by three. The key is
+        // built from the first item's position and the first two UUIDs; it
+        // matches these ecc83 items, but review 2 found 12 of 499 items on a
+        // stripped cm5_minima it did not match (cause not established), so
+        // the test does not rely on it beyond this board.
+        let stripped = tmp.path().join("ecc83-pp.kicad_pcb");
+        set(&mut project, "error");
+        std::fs::write(stripped.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &stripped, false).await.unwrap();
+        let open = at_error.unconnected_items.clone().unwrap();
+        let keys: Vec<serde_json::Value> = open
+            .iter()
+            .take(3)
+            .map(|item| {
+                let pos = item.pos.unwrap();
+                let ids: Vec<&str> = item
+                    .items
+                    .iter()
+                    .filter_map(|i| i.uuid.as_deref())
+                    .collect();
+                serde_json::json!([
+                    format!(
+                        "unconnected_items|{}|{}|{}|{}",
+                        (pos.x * 1e6).round() as i64,
+                        (pos.y * 1e6).round() as i64,
+                        ids.first().copied().unwrap_or(""),
+                        ids.get(1).copied().unwrap_or("")
+                    ),
+                    "intended"
+                ])
+            })
+            .collect();
+        project["board"]["design_settings"]["drc_exclusions"] = serde_json::json!(keys);
+        std::fs::write(stripped.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let excluded = run_drc(&cli, &stripped, false).await.unwrap();
+        assert_eq!(
+            excluded.unconnected_items.as_ref().map(Vec::len),
+            Some(open.len() - 3)
+        );
+        assert_eq!(excluded.excluded.len(), 3, "{:?}", excluded.excluded);
+        assert!(excluded
+            .excluded
+            .iter()
+            .all(|item| item.exclusion_comment.as_deref() == Some("intended")));
+        // kicad-cli's list of skipped checks is read: KiCad 10.0.8 ignores
+        // `track_not_centered_on_via` by default.
+        assert!(excluded
+            .ignored_checks
+            .iter()
+            .flatten()
+            .any(|check| check.key == "track_not_centered_on_via"));
+        // Excluded findings get the same ownership pass as open ones.
+        assert!(excluded
+            .excluded
+            .iter()
+            .flat_map(|finding| &finding.items)
+            .all(|item| item.ownership_status.is_some()));
     }
 
     /// Live, against KiCad's own ecc83 demo: with its schematic beside the
@@ -2474,10 +4922,14 @@ mod drc_parse_tests {
             .expect("kicad-cli pcb drc on the lone board");
         assert!(report.schematic_parity.is_none());
         assert!(report.missing_categories().contains(&"schematic_parity"));
+        // KiCad 10.0.7 gives no message for a lone board (exit 0, empty
+        // array); earlier releases print PARITY_NOT_RUN. Either way the
+        // parity result must be withheld with a diagnostic.
         assert!(report
             .schematic_parity_diagnostic
             .as_deref()
-            .is_some_and(|reason| reason.contains(PARITY_NOT_RUN)));
+            .is_some_and(|reason| reason.contains(PARITY_NOT_RUN)
+                || reason.contains("root schematic is unavailable")));
 
         // A project of another name beside the board is not consulted.
         let renamed = tmp.path().join("renamed");
@@ -3715,6 +6167,8 @@ mod drc_ownership_tests {
                     "description": "constructed parity item",
                     "uuid": UNKNOWN
                 }))],
+                exclusion_comment: None,
+                excluded_from: None,
             });
         assert!(!report.schematic_parity.as_ref().unwrap().is_empty());
         enrich_drc_items(&mut report, BOARD);

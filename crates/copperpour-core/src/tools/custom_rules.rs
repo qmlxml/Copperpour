@@ -521,7 +521,9 @@ async fn kicad_verdict(
         ),
     )
     .await?;
-    let report = match crate::tools::cli::run_drc(cli, &copy, false).await {
+    // The copy is private (a temporary directory), so a kicad-cli killed past
+    // its limit leaves its lock file and partial output out of the project.
+    let report = match crate::tools::cli::run_drc_on_private_copy(cli, &copy, false).await {
         Ok(report) => report,
         Err(error) => {
             return Ok(Some(format!(

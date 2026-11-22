@@ -73,13 +73,23 @@ pub(crate) fn report_write_failure(
 }
 
 fn uncertain(board: &Path, operation: &str, reason: impl std::fmt::Display) -> CallToolResult {
+    // A refill recomputes every fill from the board's current geometry, so
+    // repeating it cannot apply work twice; telling the caller not to repeat
+    // it left a board whose fills stay stale after a sync (step 7b review 3).
+    let guidance = if operation == "refill_zones" {
+        "The fills may be stale until a refill succeeds. A refill only recomputes the fills from \
+         the board as it is, so it can be repeated safely; repeat it, then save the board."
+    } else {
+        "The operation was not accepted as verified. Inspect the requested board in KiCad and its \
+         saved file before retrying; do not repeat possibly applied work blindly."
+    };
     CallToolResult::error_kind(
         ToolErrorKind::MutationOutcomeUncertain {
             operation: operation.into(),
             path: board.display().to_string(),
             reason: reason.to_string(),
         },
-        format!("{operation}: {reason}. The operation was not accepted as verified. Inspect the requested board in KiCad and its saved file before retrying; do not repeat possibly applied work blindly."),
+        format!("{operation}: {reason}. {guidance}"),
     )
 }
 
@@ -151,15 +161,37 @@ pub(crate) async fn run(
             )));
         }
     }
+    // kicad-cli needs the board path as text. Refused here, before any live
+    // save or refill, rather than as an uncertain outcome after the save.
+    if board.to_str().is_none() {
+        return Ok(Err(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "board".into(),
+                reason: "path is not valid UTF-8, which kicad-cli's arguments require".into(),
+            },
+            format!(
+                "The board path {} is not valid UTF-8, which kicad-cli's arguments require. \
+                 No refill, save or CLI DRC was started.",
+                board.display()
+            ),
+        )));
+    }
     let mut saved_snapshot = None;
     if sync {
         let path = board.to_path_buf();
         let synchronized = with_board_ipc_classified(ctx, board, move |client, _| {
-            let operation = || -> anyhow::Result<String> {
-                if refill {
-                    client.refill_zones()?;
-                    client.wait_for_board_ready(READY_TIMEOUT)?;
+            // A failed refill is reported as `refill_zones`, before anything
+            // is saved, so its message says it can be repeated (step 7b
+            // documentation review): the sync's warning offers this path.
+            if refill {
+                if let Err(error) = client
+                    .refill_zones()
+                    .and_then(|()| client.wait_for_board_ready(READY_TIMEOUT))
+                {
+                    return Ok(Err(uncertain(&path, "refill_zones", error)));
                 }
+            }
+            let operation = || -> anyhow::Result<String> {
                 client.save_board()?;
                 client.wait_for_board_ready(READY_TIMEOUT)?;
                 let live = client.save_document_to_string()?;
@@ -241,6 +273,23 @@ fn normalize_snapshot_metadata(node: &mut copperpour_sexp::SexpNode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed refill says it can be repeated, since it only recomputes the
+    /// fills; other uncertain operations keep the warning against repeating
+    /// them (step 7b review 3).
+    #[test]
+    fn a_failed_refill_says_it_can_be_repeated() {
+        let text = |result: &CallToolResult| format!("{:?}", result.content);
+        let board = Path::new("/tmp/board.kicad_pcb");
+        let refill = text(&uncertain(board, "refill_zones", "timed out"));
+        assert!(refill.contains("can be repeated safely"), "{refill}");
+        assert!(!refill.contains("do not repeat"), "{refill}");
+        let save = text(&uncertain(board, "save", "timed out"));
+        assert!(
+            save.contains("do not repeat possibly applied work"),
+            "{save}"
+        );
+    }
     use crate::{mcp::handler::McpHandler, test_support::MockIpcServer, tools::ServerConfig};
     use copperpour_ipc::gen::kiapi;
     use prost::Message;
@@ -494,6 +543,104 @@ mod tests {
                         .any(|s| s.ends_with("SaveDocument")));
                 }
             }
+        }
+    }
+
+    /// A board path kicad-cli cannot take is refused before the live save,
+    /// not reported as an uncertain outcome after it. Such a path cannot
+    /// arrive through MCP (its arguments are JSON text), so `run` is called
+    /// directly.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_board_path_that_is_not_utf8_is_refused_before_the_live_save() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bo\xffard.kicad_pcb"));
+        let ctx = crate::tools::ToolContext::new(
+            ServerConfig::default(),
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let Ok(Err(refusal)) = run(&ctx, &board, &json!({"sync_live_board": true})).await else {
+            panic!("expected a refusal");
+        };
+        let text = serde_json::to_string(&refusal).unwrap();
+        assert!(text.contains("not valid UTF-8"), "{text}");
+        assert!(
+            text.contains("No refill, save or CLI DRC was started"),
+            "{text}"
+        );
+    }
+
+    /// A project that sets the unconnected-items check to "ignore" gets an
+    /// empty list from kicad-cli whatever the routing. The runner then counts
+    /// them in a second run on a private copy; this fake kicad-cli cannot
+    /// answer that run (it only serves a report beside the given board), so
+    /// both DRC tools report the count as unchecked (null) and say why,
+    /// rather than zero. Reporting a count would be right for any other
+    /// severity, which the control below checks.
+    #[tokio::test]
+    async fn an_ignored_unconnected_check_is_reported_as_unchecked() {
+        for tool in ["run_drc", "get_drc_violations"] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("clock.kicad_pcb");
+            std::fs::write(&board, OLD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+            )
+            .unwrap();
+            let executable = cli_fixture(dir.path(), &board);
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["isError"], false, "{result}");
+            assert!(result["unconnected_items"].is_null(), "{tool}: {result}");
+            assert!(
+                result["unconnected_items_diagnostic"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("ignore")),
+                "{tool}: {result}"
+            );
+            // Control: with the check at "error", the empty list is a count.
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#,
+            )
+            .unwrap();
+            cli_fixture(dir.path(), &board);
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["unconnected_items"], 0, "{tool}: {result}");
+            assert!(
+                result["unconnected_items_diagnostic"].is_null(),
+                "{tool}: {result}"
+            );
+        }
+    }
+
+    /// Both DRC tools carry `unconnected_items_waiver` when the project
+    /// waives unconnected items and the second run counted them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_waived_count_is_reported_with_its_waiver() {
+        for tool in ["run_drc", "get_drc_violations"] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("clock.kicad_pcb");
+            std::fs::write(&board, OLD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+            )
+            .unwrap();
+            let executable = cli::test_support::severity_aware_drc_cli(dir.path(), "");
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(result["unconnected_items"], 1, "{tool}: {result}");
+            assert!(
+                result["unconnected_items_waiver"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("ignore")),
+                "{tool}: {result}"
+            );
         }
     }
 
