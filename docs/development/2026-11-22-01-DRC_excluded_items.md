@@ -276,3 +276,28 @@ excluded one by one with their own comments.
 
 Found outside the step and recorded in the backlog: open warning-level design-rule violations give
 READY with no issue, while warning-level unconnected items give NEEDS REVIEW.
+
+## As shipped, against the backlog item
+
+Planned (backlog closing condition): the response gives the count of excluded items. Shipped:
+- excluded findings, from every category, are reported apart from the open ones, which keep their
+  counts;
+- counts in total and of errors, groups by rule and severity, and up to a limit listed with their
+  comments, items and ownership details;
+- named in the readiness summary sentence;
+- the complete list in the report file and in `run_drc` with a large enough `limit`;
+- an excluded short gives NEEDS REVIEW;
+- a script to re-check the kicad-cli flags after an upgrade.
+
+Not shipped, recorded in `docs/BACKLOG.md`:
+- other checks set to "ignore";
+- confirming exclusions through `included_severities`;
+- stale exclusions;
+- warning-level design-rule violations at READY.
+
+Commits:
+- `391c71ec`: implementation;
+- `fdfc83b5`: review 1;
+- `45994055`: review 2;
+- the review 3 commit after it;
+- this record.
