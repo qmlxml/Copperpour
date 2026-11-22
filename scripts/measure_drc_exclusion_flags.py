@@ -14,7 +14,7 @@ with them, and whether the open findings match by (type, severity).
 Each board's whole project folder is copied into a temporary folder, so the
 footprint library table, sub-sheets and rules file are there as in the project,
 and kicad-cli gets a scratch XDG_CONFIG_HOME, so nothing is written beside the
-board or into the user's KiCad settings.
+board and its settings are not written into the user's KiCad configuration.
 
 Exit status: 0 when every board matches; 1 when a category differs, when the
 report does not list "exclusion" in `included_severities`, or when the project

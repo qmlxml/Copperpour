@@ -13,7 +13,8 @@ for them (`--severity-error --severity-warning --severity-exclusions`) and repor
   - `items`, up to `limit` findings for `run_drc`, 50 for `get_drc_violations` and 20 for the
     others. Within that limit each group has one finding listed before any has two, errors
     first, then by rule and position. Each has `rule`, `severity`, `description`, `comment`
-    (`null` when the exclusion has none), `pos` and `items`. Comment text appears only here;
+    (`null` when the exclusion has none), `pos` and `items`. Within `excluded_items`, comment text
+    appears only on these entries;
   - `shown` and `truncated`;
   - `full_report`, the `output` path when `run_drc` or `get_drc_violations` wrote one.
 
@@ -26,8 +27,9 @@ for them (`--severity-error --severity-warning --severity-exclusions`) and repor
   (`shorting_items`), which gives NEEDS REVIEW with an issue naming the net tie footprint. When
   there are excluded findings, its `summary` sentence counts them and their errors, and names
   `run_drc` with a sufficient `limit` when some are not listed.
-- The DRC report file that `run_drc` writes to `output` is the serialised report and holds every
-  excluded finding, under `excluded`, each with `exclusion_comment`.
+- The DRC report file that `run_drc` or `get_drc_violations` writes to `output` is the serialised
+  report and holds every excluded finding, under `excluded`, each with `exclusion_comment` when the
+  exclusion has a comment.
 - When the project sets the unconnected-items check to "ignore", excluded unconnected items come
   from the second DRC run and are listed the same way.
 

@@ -1624,7 +1624,8 @@ async fn handle_validate_for_manufacturing(
                     ),
                     "fix": "Confirm each short is intended. Make an intended short with a net \
                             tie footprint (its net-tie pad groups), which DRC accepts, and remove \
-                            the exclusion; excluded_items in the DRC summary lists the shorts"
+                            the exclusion; excluded_items in the DRC summary counts the shorts and lists them \
+                            up to its limit, and run_drc lists all"
                 }));
             }
             for missing in report.missing_categories() {

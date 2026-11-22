@@ -1,7 +1,7 @@
 # DRC reports the findings a project excludes
 
 Backlog item: "Other DRC checks set to 'ignore', or excluded items, give zeros that look checked",
-the part about excluded items. The part about other ignored checks stays open in
+the part about excluded items (the entry has since been split into two). The part about other ignored checks stays open in
 `docs/BACKLOG.md`.
 
 ## Before this step
@@ -29,13 +29,16 @@ violations. Three unconnected items were excluded in the project file.
 - **The excluded findings.** Each carries `"excluded": true` and a `comment` key. Its severity is
   its rule's severity ("error" here).
 - **The comment.** KiCad's own form `[key, comment]` in `drc_exclusions` gives the comment text. A
-  separate `drc_exclusions_comments` map gave an empty comment, so a plain key string has no
-  comment, and the parser uses "" when none is given.
+  separate `drc_exclusions_comments` map gave an empty comment `""`, as does a key given without a
+  comment. The first version of the parser stored `""` then; since fix pass 3 item 7 it stores no
+  comment.
 - **With the project at "ignore" for unconnected items**, the first run reports no unconnected
-  items, excluded or not. So the second run's excluded unconnected items are not counted twice.
+  items, excluded or not. So the second run's excluded unconnected items are not counted twice
+  (except when the project file is saved during the run; fix pass 1 item 8).
 
-Copperpour supports KiCad 10 only (README), and every KiCad 10 kicad-cli has these flags
-(measured on 10.0.8; the flags are in KiCad 8's documentation, which is read, not measured). They
+Copperpour supports KiCad 10 only (README). The flags were measured on 10.0.8 only; other 10.x
+releases are assumed to have them, because they are already in KiCad 8's documentation (read, not
+measured). They
 are therefore passed unconditionally.
 
 ## Implementation
@@ -53,7 +56,8 @@ are therefore passed unconditionally.
     severity, description, comment and position.
   - The readiness check lists them, and the design review gives a count.
   - The SES import's DRC evidence lists rule, severity and comment.
-  - (Fix pass 1 made every response use one listing, `DrcReport::excluded_json`.)
+  - (Fix pass 1 made every response use one listing, `DrcReport::excluded_json`, which fix pass 2
+    replaced by the bounded `DrcReport::excluded_summary`.)
 
 Tests:
 - `excluded_findings_are_split_out_with_their_comment` (unit). It failed with the parser
@@ -88,7 +92,8 @@ since KiCad can exclude every finding of a rule at once; and after fix pass 2 ca
 added there too.)
 
 The readiness fix text for waived unconnected items now says that excluded items do not change the
-verdict and are listed. It used to say they were not reported yet.
+verdict and are listed. It used to say they were not reported yet. (Fix pass 3 item 6 rewrote it
+again: it now says they are reported in `excluded_items`, where at most 20 are listed.)
 
 Test: `an_excluded_error_is_listed_and_does_not_block`. It failed with the parser counting
 excluded findings as open.
@@ -100,7 +105,8 @@ counts without flags, by (type, severity), on five demos: cm5_minima, ecc83, vid
 and complex_hierarchy. cm5_minima's project carries 5 real exclusions, which are now reported.
 `included_severities` in kicad-cli's report reads `["error","warning","exclusion"]` with the flags.
 The comparison is saved as `scripts/measure_drc_exclusion_flags.py`, to run after a KiCad upgrade;
-its first run gave equal counts on cm5_minima and ecc83.
+its first run gave equal counts on cm5_minima and ecc83, on a copy that, as review 2 item 3 found,
+lacked the footprint library table and the sub-sheets.
 
 Findings and fixes:
 1. **The unit test checked only `--severity-exclusions`.**
@@ -114,13 +120,16 @@ Findings and fixes:
      `excluded`.
    - The check that skips the board read when no finding has items looked at open findings only.
    - Fixed: both include excluded findings; `all()`, used for counts, still does not. The live test
-     asserts an ownership status on every excluded item.
+     asserts an ownership status on every excluded item. ("The unavailable marking" above is the
+     pass that marks ownership as unavailable when the board cannot be read.)
 4. **The listings could not tell excluded unconnected items apart.**
    - Their description is always the same, and the readiness listing had no position or items.
    - Fixed: one listing, `DrcReport::excluded_json`, used by every response, gives rule, severity,
-     description, comment, position and items.
+     description, comment, position and items. (Replaced in fix pass 2 by
+     `DrcReport::excluded_summary`, which is bounded.)
 5. **An exclusion without a comment was `""` in three responses and `null` in one.** Fixed:
-   `null` everywhere, in the shared listing.
+   `null` in every tool response, through the shared listing. The report file kept `""` until fix
+   pass 3 item 7.
 6. **The migration note named the wrong keys for the report file, and did not name
    `excluded_unconnected_items`.** Fixed, in the note and in `tool-directory.md`.
 7. **The second run's excluded items had no test.** Added
@@ -147,22 +156,26 @@ Findings and fixes:
 ## Review 2 (robustness) and fix pass 2
 
 The reviewer measured on kicad-cli 10.0.8 with a copy of cm5_minima with every track and zone
-removed: 499 unconnected items and 371 violations, with 499 exclusions added. The tools were called
+removed: 499 unconnected items and 371 violations, with 499 exclusions added. kicad-cli excluded
+487 of them (item 6), plus 2 of the project's own 5 exclusions, the courtyard errors: 489 excluded
+findings in all. The tools were called
 through the real MCP server.
 
 Findings and fixes:
 1. **The excluded list had no bound and could fill most of a response.**
    - Measured: each entry was 600 bytes with its items and ownership details. With 489 excluded
      findings, `excluded_items` was 293 KB in every tool.
-   - `run_drc` with `limit: 1` returned 294 KB, and `run_design_review` returned 492 KB, about 120k
-     tokens.
-   - A client that cuts tool output at about 25,000 tokens would lose the verdict past roughly 100
-     to 170 exclusions. Fix pass 1 item 11 had assumed projects carry few exclusions; a partly
+   - `run_drc` with `limit: 1` returned 294 KB, and `run_design_review` returned 492 KB, estimated
+     at about 120k tokens (bytes divided by four).
+   - A client that cuts tool output at about 25,000 tokens would, by the same estimate, cut the
+     responses past roughly 100 to 170 exclusions, and with them the verdict of the readiness check
+     and the findings of the design review. Fix pass 1 item 11 had assumed projects carry few exclusions; a partly
      routed board or bulk-excluded silkscreen findings carry hundreds.
    - Decided by the author and an independent second opinion, which agreed on the same option and
      the same limit of 20. `excluded_items` is now an object (`DrcReport::excluded_summary`):
      - every excluded finding counted;
-     - every waiver reason shown by group (rule, severity, comment), largest first;
+     - every waiver reason shown by group (rule, severity, comment), largest first (superseded by
+       fix pass 3 item 2: one group per rule and severity, errors first, never cut);
      - up to a limit listed one by one, errors first, then by rule and position, with `shown` and
        `truncated`.
    - The limit is the call's `limit` for `run_drc`, 50 for `get_drc_violations`, and 20 (about
@@ -173,7 +186,8 @@ Findings and fixes:
      response is not cut, and keeping keys in insertion order would change every response in the
      workspace.
    - The groups are capped at 50, with `groups_truncated`, because exclusions that each have
-     their own comment form one group each.
+     their own comment form one group each. (Superseded by fix pass 3 item 2, which removed the
+     cap and `groups_truncated`.)
    - Test: `the_excluded_listing_is_bounded_and_counts_every_finding`, which failed with the
      limit removed.
 2. **The measurement script treated a kicad-cli failure as a difference.**
@@ -202,7 +216,8 @@ Findings and fixes:
    was not established. Production code builds no keys. The test comment says the key is checked
    only on ecc83's items. The migration note says that an entry's `pos` is its first item's
    position, not the one in the exclusion's key, so entries are matched to exclusions by UUID.
-7. **A board with only excluded findings now pays the board read for the ownership pass.** This is
+7. **A board with only excluded findings now reads the board file once more, for the ownership
+   pass.** This is
    intended, by fix pass 1 item 3; it is one read per call.
 8. **An `"excluded"` value that is not a boolean leaves the finding open.** The parser accepts
    only the boolean true, which errs toward counting the finding; the code comment says so. The
@@ -244,8 +259,8 @@ excluded one by one with their own comments.
      - groups are one per rule and severity, errors first, with `commented` and
        `distinct_comments`, and are never cut (KiCad's rule set bounds them);
      - items are chosen round by round, so within the limit each group has one listed before any
-       has two. The limit is not stretched: past 20 groups, the later groups are counted but not
-       listed.
+       has two. The limit is not stretched: past 20 groups, the findings of the later groups are
+       counted in `groups`, but none of them is in `items`.
    - Comment text now appears only on listed items. This narrows the earlier second opinion's
      point that a visible comment is part of "not hidden"; `run_drc` shows every comment.
    - Test: `the_excluded_listing_is_bounded_and_counts_every_finding`, rewritten. It failed with
@@ -272,7 +287,9 @@ excluded one by one with their own comments.
    - Parity findings that change which pins connect may belong with shorts; that is to be decided
      deliberately, not added here.
    - Test: `an_excluded_short_needs_review`. It failed with the issue removed.
-   - Rule A: the READY test's comment now names this state and the count.
+   - As required for a test asserting that no corrective action is taken, the READY test's
+     comment now states when not blocking would be wrong: for a short, or for an exclusion that is
+     not shown.
 
 Found outside the step and recorded in the backlog: open warning-level design-rule violations give
 READY with no issue, while warning-level unconnected items give NEEDS REVIEW.
@@ -299,5 +316,34 @@ Commits:
 - `391c71ec`: implementation;
 - `fdfc83b5`: review 1;
 - `45994055`: review 2;
-- the review 3 commit after it;
+- `196b215a`: review 3;
 - this record.
+
+## Documentation review
+
+An independent reviewer checked the documents against the code at `aeb5e4b7`. No number or
+attribution was wrong, and no product names appear. The tool-directory rows, the contract entry,
+the script and the code comments were accurate apart from a few phrases.
+
+Corrected:
+- **Superseded statements, now marked.** The old listing function, the groups keyed by comment and
+  their cap, `""` against `null`, the comment as the marker of an excluded finding, and the
+  earlier fix text.
+- **Claims that said more than was measured.** The flags are measured on 10.0.8 only. The first run
+  of the script was on an incomplete copy. The token figures are estimates. The 489 excluded
+  findings are now explained as 487 matched keys plus 2 of the project's own exclusions.
+- **Compressed phrases**, rewritten, and the reference to a rule kept outside the repository
+  replaced by the rule's content.
+- **The backlog.** The stale cross-reference, and `excluded_items.count` in place of an "empty
+  list".
+- **`tool-directory.md`.** It says the items are chosen at least one per rule and severity.
+- **The contract.** It says the comparison covers design-rule violations, open and excluded.
+- **The migration note.** It names both tools that write the report file, and says the comment key
+  is absent when there is no comment.
+- **Code.**
+  - The `exclusion_comment` and `comparable_findings` comments are corrected.
+  - `get_drc_violations`' `severity` description says it applies to open findings.
+  - The excluded-short fix text says the shorts are listed up to the limit.
+
+Gate after fix pass 3 (`logs/gate-drc-excluded.summary`): 3,879 passed, 0 failed, 121 ignored,
+`home-untouched` PASS.

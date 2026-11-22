@@ -256,7 +256,8 @@ pub struct DrcViolation {
     /// nowhere else.
     pub items: Vec<ReportItem>,
     /// For an excluded item ([`DrcReport::excluded`]), the comment the user
-    /// gave the exclusion in KiCad. Absent otherwise.
+    /// gave the exclusion in KiCad. Absent for open findings and for an
+    /// exclusion without a comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusion_comment: Option<String>,
     /// For an excluded item, the report category kicad-cli listed it under
@@ -1586,7 +1587,7 @@ wait
     }
 
     /// The listing is bounded: every excluded finding is counted and grouped
-    /// by its reason, and at most `limit` are listed, errors first, with the
+    /// by rule and severity, and at most `limit` are listed, errors first, with the
     /// cut declared. Listing all would be right only while the response fits
     /// the client, which 489 entries (293 KB) did not in review 2.
     #[test]
@@ -2441,7 +2442,8 @@ async fn forced_drc(
     Ok(report)
 }
 
-/// The count of each kind of DRC violation in `report`, leaving out the
+/// The count of each kind of DRC violation in `report`, open and excluded
+/// counted apart, leaving out the
 /// footprint-library checks (`lib_footprint_*`): a private copy without the
 /// project's footprint library table reports those differently (measured on
 /// ecc83 and video in review 3 of the waiver step), and nothing else.

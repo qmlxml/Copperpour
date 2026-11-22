@@ -96,8 +96,8 @@ the DRC runner makes a second run on a private copy (`cli::forced_drc`), because
 overrides "ignore" (measured). The copy holds the board, the project file with that one severity
 set to "error" (re-serialised), and the `.kicad_dru`; not the footprint library table, the
 schematic or the `.kicad_prl`. Only its unconnected items are used: the open ones, and those the
-project's DRC exclusions exclude (added the same day). Each call checks that its other
-findings, leaving out the footprint-library checks, equal the first run's, and reports the category
+project's DRC exclusions exclude (added the same day). Each call checks that its design-rule
+violations, open and excluded, leaving out the footprint-library checks, equal the first run's, and reports the category
 as unchecked when they do not. The first run still runs on the project, so the second condition
 above does not apply: the copy adds a run rather than moving one
 (`docs/development/2026-11-22-00-DRC_waived_unconnected_items.md`).

@@ -44,7 +44,8 @@ Each entry names where it was found, what is wrong, and the condition that close
   gives NEEDS REVIEW for waived or warning-level unconnected items. A failed second run leaves the
   category unchecked. Live tests cover "ignore"; "warning" is covered by a unit test through the
   tool with a fake kicad-cli. Other ignored checks and excluded items remain in the next entry. The
-  author closed this entry on that reduced condition, with exclusions moved to the next entry; the
+  author closed this entry on that reduced condition, with exclusions moved to the next entry
+  (and later given their own entry, fixed 2026-11-22, below); the
   closing condition had asked for live tests at "warning" and with exclusions as well.
 - **Other DRC checks set to "ignore" give zeros that look checked** (review 1 of
   `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8):
@@ -54,10 +55,12 @@ Each entry names where it was found, what is wrong, and the condition that close
   recorded decision.
 - **~~Excluded DRC items vanish from every report.~~ Fixed 2026-11-22**
   (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
-  findings (`--severity-exclusions`), keeps them out of the open counts, and reports them with the
-  user's comment in `excluded_items`. Measured on kicad-cli 10.0.8.
-- **An empty `excluded_items` list is not confirmed by kicad-cli** (review 1 of
-  `docs/development/2026-11-22-01-DRC_excluded_items.md`, read only): kicad-cli's report names the
+  findings (`--severity-exclusions`), keeps them out of the open counts, and reports them in
+  `excluded_items`: counted, grouped by rule and severity, and listed with the user's comment up to
+  a limit. Measured on kicad-cli 10.0.8.
+- **An `excluded_items.count` of 0 is not confirmed by kicad-cli** (review 1 of
+  `docs/development/2026-11-22-01-DRC_excluded_items.md`, found by reading the report format, not
+  measured): kicad-cli's report names the
   severities it included in `included_severities`, and the parser does not check that it contains
   `"exclusion"`. A kicad-cli that accepted the flag and reported nothing for it would give an
   empty list that looks checked. `scripts/measure_drc_exclusion_flags.py` checks this by hand after
