@@ -14,13 +14,14 @@ second DRC run with the check at "error", and show them as a waiver to review.
 ## Implementation
 
 - **The second run.** In `cli::run_drc_with`, when a read of the project file before or after the
-  run says "ignore", and kicad-cli reported no unconnected items, `forced_unconnected_items` runs a
-  second DRC.
+  run says "ignore", and kicad-cli reported no unconnected items, `forced_unconnected_items` (renamed
+  `forced_drc` in fix pass 3, when it came to return the whole report) runs a second DRC.
   - It runs on a private copy of the board, beside a copy of the project file with only that
     severity set to "error".
-  - Only the unconnected list is taken from that run. Connectivity comes from the board file
-    alone, so the copy's count is the project's. The second opinion's concern about copies does
-    not apply, because the copy differs from the project in one value.
+  - Only the unconnected list is taken from that run. This commit held that connectivity comes from
+    the board file alone, so that the copy, differing from the project in one value, gives the
+    project's count. Both were corrected later: fix pass 1 found that the custom rules file changes
+    the count when zones are refilled, and fix pass 3 added a comparison on each call.
 - **How the items are reported.** As warnings, with `unconnected_items_waiver` saying the project
   waives them and where the count comes from.
 - **A failed second run.** The category stays unchecked (`null`, with the diagnostic). It never
@@ -74,8 +75,8 @@ Findings and fixes:
    - Exposed: `run_drc` and `get_drc_violations` with `refill_zones` and without the live sync.
      The readiness check, the design review and the SES import pass no refill.
    - Fixed: the board's `.kicad_dru` is copied beside the private copy, when it is a regular file
-     of at most 16 MB. The code comment and this log no longer say the copy differs from the
-     project in one value only.
+     of at most 16 MB. The code comment no longer says the copy differs from the project in one
+     value only; this log's Implementation section is marked as corrected.
    - Tests:
      - `the_second_run_gets_the_refill_flag_and_the_rules_file`;
      - a second case in the live test: the routed ecc83 board with that rule, refilled. It failed
@@ -100,7 +101,8 @@ Findings and fixes:
 ## Review 2 (robustness) and fix pass 2
 
 The reviewer measured on kicad-cli 10.0.8. On vme-wren (a 70 MB board with a `.kicad_dru`), the
-second run took 44 s and 53 s in two runs, using 1.4 GB of memory.
+second run took 44 s and 53 s in two runs without zone refill, using 1.4 GB of memory. With refill,
+review 1 measured about 5 minutes for the two runs together.
 
 Findings and fixes:
 1. **A rules file that was not a regular file was skipped without notice, while the project file
@@ -140,8 +142,9 @@ Findings and fixes:
 7. **A transient failure of the second run's project read gives unchecked.** This fails in the
    safe direction; the error now names the file.
 8. **The failure text embedded all of kicad-cli's output, and named no file.** Fixed: the
-   diagnostic carries the error's first line, cut to 300 characters (`short_error`), and each step
-   of the second run names the file it was working on.
+   diagnostic carries the error's first line, cut to 300 characters (`short_error`). The board, rules
+   and project-file steps name the file they were working on; writing the copy's project file and
+   reading the second run's report do not.
 9. **Without the live sync, a save in KiCad between the two runs could mix two versions of the
    board in one report.** Not changed; with `sync_live_board` the board comparison after the run
    covers both runs. This is the same window the first run already had, made longer.
@@ -165,8 +168,11 @@ Measured on kicad-cli 10.0.8:
 - **When kicad-cli reads the project file.** With strace on vme-wren, kicad-cli opens the project
   file 0.72 s after it starts.
 - **The copy's other findings.** On a copy without the footprint library table, the
-  footprint-library checks differ (15 on ecc83 against 0; on video, 189 `lib_footprint_issues`
-  against 129 `lib_footprint_mismatch`). Every other kind matched.
+  footprint-library checks differ: on ecc83, 15 on the copy against 0 on the project. On video,
+  this reviewer counted 189 `lib_footprint_issues` on the copy against 129 `lib_footprint_mismatch`
+  on the project. The documentation reviewer counted 0 against 28 on video, with another global
+  footprint library table and board state, so these counts depend on the setup. In both runs every
+  other kind of finding matched.
 - **Exclusions.** With `--severity-exclusions` kicad-cli reports excluded items with
   `"excluded": true` and the user's comment.
 
@@ -176,7 +182,9 @@ Findings and fixes:
    - Fixed in two ways:
      - Each call now compares the second run's other findings with the first run's, leaving out
        the footprint-library checks, and leaves the category unchecked when they differ
-       (`comparable_findings`). That also catches a board or rules file saved between the runs.
+       (`comparable_findings`). The check is indirect: it compares the count of each other kind of
+       finding, not the unconnected count that is used. It catches a save between the runs that
+       changes those counts; a save that changes only connectivity is not detected.
      - The copy is written into `docs/RELIABILITY_CONTRACT.md` as a third entry of the named
        exception, saying what is copied, what is not, and why the second condition does not apply.
    - This log's earlier sentence, that the second opinion's concern about copies "does not
@@ -193,8 +201,17 @@ Findings and fixes:
 4. **Fix pass 2 removed the read after the run, which reopened a window where a real count was
    reported as a checked zero.** If the user saved "ignore" in the 0.7 s before kicad-cli read the
    file, kicad-cli applied "ignore", and the code reported a checked 0.
-   - Fixed: the second run is made when either read says "ignore", which is right for all four
-     orderings.
+   - Fixed: the second run is made when either read says "ignore". The four cases are:
+     - "ignore" to "error", saved before kicad-cli reads the file: kicad-cli applies "error" and
+       reports the items itself;
+     - "ignore" to "error", saved after: kicad-cli applies "ignore", and the second run counts the
+       items;
+     - "error" to "ignore", saved before: kicad-cli applies "ignore", and the second run counts the
+       items (the case fix pass 2 had left reported as a checked zero);
+     - "error" to "ignore", saved after: kicad-cli applies "error" and reports a real count. If
+       that count is zero, it is reported with a waiver. That undoes fix pass 2's item 6 for this
+       one case, which is accepted: by the end of the run the project does waive the check, and the
+       count is right.
    - Test: `a_save_to_ignore_during_the_run_does_not_hide_items`, which failed with the read after
      the run left out.
 5. **The tool description of `validate_for_manufacturing` did not mention NEEDS REVIEW.** It now
@@ -208,8 +225,12 @@ Findings and fixes:
    the new live test, is back above its own test.
 8. **Tests that assert an action is not taken** now name the state in which not acting would be
    wrong.
-   - New test `a_waived_count_that_could_not_be_made_is_not_ready`: a failed second run gives NOT
-     READY.
+   - `a_waived_count_that_could_not_be_made_is_not_ready` (was
+     `an_ignored_unconnected_check_blocks_readiness_and_names_the_fix`, rewritten): a failed
+     second run gives NOT READY. It no longer checks the fix text.
+
+The live tests (`drc_parse_tests::live`, both cases) were run again after the comparison was added,
+before this pass was committed, and passed on kicad-cli 10.0.8.
 
 ## As shipped, against the backlog item
 
@@ -228,3 +249,42 @@ Commits:
 - `985f8ce9`: review 1;
 - `2795b7a3`: review 2;
 - this commit: review 3.
+
+## Documentation review
+
+An independent reviewer checked the documents against the code at `4b6c540c`, with kicad-cli
+10.0.8 runs on ecc83 and video. Confirmed:
+- all sixteen test names cited, and the renames;
+- the limits and the timings' consistency;
+- the attributions;
+- the contract's third entry, which matches `forced_drc`.
+
+Corrected:
+- **Superseded statements.**
+  - The Implementation section's old function name and its two claims (connectivity from the
+    board alone; the copy differing in one value) are marked as corrected by fix passes 1 and 3.
+  - Fix pass 1's note says so.
+- **Fix pass 3's four cases** are written out, including the one where it accepts again what fix
+  pass 2 had changed.
+- **The comparison is stated as indirect.** It compares the other findings, not the count used, so
+  a save that changes only connectivity is not detected.
+- **Measurements.**
+  - The video footprint counts are given with the documentation reviewer's different result and
+    the reason they depend on the setup.
+  - The timings say they were without refill, with the refill figure added.
+  - Review 2's claim that every step names its file is narrowed to the steps that do.
+- **Tests.** The rewritten readiness test is named as rewritten, and the re-run of the live tests
+  after fix pass 3 is recorded.
+- **The backlog.** The closed entry says it was closed on a reduced condition, by the author.
+- **The migration note.** It says what "before" means (v0.15.0) and gives the refill time.
+- **`tool-directory.md`.** The `run_design_review` row describes the second run, and the
+  `validate_for_manufacturing` row gives the NOT READY case.
+- **Code comments.**
+  - The `DrcReport` field comments now include the second run.
+  - A stale claim about a routing loop is removed.
+  - A test comment that described the wrong outcome is corrected.
+  - A wrong date is fixed.
+  - Two repeated comments are merged.
+
+Gate after fix pass 3 (`logs/gate-drc-waiver.summary`): 3,872 passed, 0 failed, 121 ignored,
+`home-untouched` PASS.

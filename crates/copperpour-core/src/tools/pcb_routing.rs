@@ -1106,9 +1106,8 @@ async fn candidate_drc(
     }
     let mut report = cli::run_drc_on_private_copy(cli_path, &copy, false).await?;
     // `run_drc_on_private_copy` sees the project file copied beside the
-    // candidate; the message names the source project's file instead.
-    // The runner's texts name the copy's project file, in a folder removed
-    // when this call returns; the caller knows the source project's file.
+    // candidate, in a folder removed when this call returns; its texts name
+    // the source project's file instead.
     let copied_project = copy.with_extension("kicad_pro");
     let to_source = |text: String| {
         text.replace(

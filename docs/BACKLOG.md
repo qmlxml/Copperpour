@@ -43,7 +43,9 @@ Each entry names where it was found, what is wrong, and the condition that close
   copy with the check at "error", and reports them as waived warnings. `validate_for_manufacturing`
   gives NEEDS REVIEW for waived or warning-level unconnected items. A failed second run leaves the
   category unchecked. Live tests cover "ignore"; "warning" is covered by a unit test through the
-  tool with a fake kicad-cli. Other ignored checks and excluded items remain in the next entry.
+  tool with a fake kicad-cli. Other ignored checks and excluded items remain in the next entry. The
+  author closed this entry on that reduced condition, with exclusions moved to the next entry; the
+  closing condition had asked for live tests at "warning" and with exclusions as well.
 - **Other DRC checks set to "ignore", or excluded items, give zeros that look checked** (review 1 of
   `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8): with every parity check set to "ignore", `schematic_parity` reads 0 for a board
   whose schematic exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to

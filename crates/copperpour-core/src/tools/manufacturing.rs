@@ -1562,9 +1562,10 @@ async fn handle_validate_for_manufacturing(
                 }));
             }
             // Unconnected items that are not errors still mean unrouted
-            // connections. Before 2026-11-22 they gave READY with no issue:
-            // at "warning" because only errors become issues, and at
-            // "ignore" because kicad-cli reported none. Now they are shown as
+            // connections. Before 2026-11-21, "ignore" gave READY with no
+            // issue because kicad-cli reported none; from 2026-11-21 it gave
+            // NOT READY. "warning" gave READY with no issue, because only
+            // errors become issues, until 2026-11-22. Now they are shown as
             // a waiver to review, never hidden and never a permanent block.
             let waived = report
                 .unconnected_items

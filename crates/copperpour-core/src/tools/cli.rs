@@ -264,8 +264,9 @@ pub struct DrcViolation {
 pub struct DrcReport {
     pub violations: Vec<DrcViolation>,
     /// `None` means this kicad-cli did not report the category at all, or the
-    /// board's project sets the check to "ignore" (`unconnected_items_diagnostic`
-    /// says so). Neither is the same as "there are none", and neither may be
+    /// board's project sets the check to "ignore" and the second run that
+    /// counts them failed or its other findings differed from the first run's
+    /// (`unconnected_items_diagnostic` says so). Neither is the same as "there are none", and neither may be
     /// rendered as zero.
     pub unconnected_items: Option<Vec<DrcViolation>>,
     /// `None` also when the parity test could not compare anything: kicad-cli
@@ -285,8 +286,8 @@ pub struct DrcReport {
     pub schematic_parity_diagnostic: Option<String>,
     /// Why `unconnected_items` is `None` although kicad-cli reported the
     /// category: the board's project sets that check's severity to "ignore",
-    /// and kicad-cli then reports an empty list whether or not the board is
-    /// routed. Absent otherwise.
+    /// so kicad-cli reported none, and the second run that counts them failed
+    /// or its other findings differed from the first run's. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected_items_diagnostic: Option<String>,
     /// Set when the project sets the unconnected-items check to "ignore" and
@@ -1412,8 +1413,10 @@ wait
     /// The project changes from "error" to "ignore" during the run. The read
     /// after the run says "ignore", so the second run counts the items: if
     /// kicad-cli read the file after the save, it applied "ignore" and its
-    /// empty list is not a checked zero. Here the fake applied "error" and
-    /// found one item, so the first run's list is kept as it is.
+    /// empty list is not a checked zero. Here the fake read "error", but its
+    /// report is replaced by an empty one, as if it had applied "ignore"; the
+    /// read after the run says "ignore", so the second run supplies the
+    /// count, as a waiver.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_save_to_ignore_during_the_run_does_not_hide_items() {
@@ -1424,7 +1427,7 @@ wait
         std::fs::write(&project, ERROR).unwrap();
         let ignore_file = dir.path().join("ignore.json");
         std::fs::write(&ignore_file, IGNORE).unwrap();
-        // The fake reads the project, then the save lands, then it reports
+        // The fake reads the project, then the project file is changed, then it reports
         // as if it had read "ignore": the case the read after the run is for.
         let cli = severity_aware_drc_cli(
             dir.path(),
@@ -2013,8 +2016,7 @@ async fn run_drc_with(
     // tools cannot report different ownership for the same violation (#413).
     //
     // A report with nothing to annotate does not pay for the board re-read and
-    // parse: a clean board is the common case, and `run_drc` is called once per
-    // candidate inside the routing loop.
+    // parse: a clean board is the common case.
     if report.all().any(|violation| !violation.items.is_empty()) {
         match tokio::fs::read_to_string(pcb).await {
             Ok(source) => enrich_drc_items(&mut report, &source),

@@ -13,7 +13,8 @@ report what it finds:
   there are any. Unconnected items at "warning" severity give NEEDS REVIEW too. When the second run
   finds none, the verdict can be READY, and its `drc` summary carries `unconnected_items_waiver` as
   the note that the project waives the check. This is the first issue
-  that produces NEEDS REVIEW; before, both cases gave READY with no issue. If the count could not
+  that produces NEEDS REVIEW; in v0.15.0, waived items and warning-level items both gave READY with
+  no issue. If the count could not
   be made, the verdict is NOT READY, as for any category that was not checked.
 - The design review lists waived items among its DRC findings, as warnings, and its DRC summary
   carries `unconnected_items_waiver`.
@@ -22,6 +23,7 @@ report what it finds:
 - The second run is used only if its other findings, leaving out the footprint-library checks,
   equal the first run's; otherwise the category is unchecked.
 - A DRC on a project at "ignore" runs kicad-cli twice: about 45 to 55 s more on a large board such
-  as the vme-wren demo, and up to two 600 s limits per call.
+  as the vme-wren demo without zone refill, about 5 minutes for both runs with refill, and up to
+  two 600 s limits per call.
 
 Items listed in the project's `drc_exclusions` are still not reported.
