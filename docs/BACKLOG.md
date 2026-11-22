@@ -65,6 +65,11 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **Whether `hole_clearance` can be the only report of a short is not measured** (same review). A
   hole of one net through copper of another may be reported as `hole_clearance` or as
   `shorting_items`. Closing condition: measured, and the check added to `SHORT_CHECKS` if it can.
+  Attempted 2026-11-22 on kicad-cli 10.0.8: a via of net 4 or net 3 placed on a net-2 track of
+  ecc83 is given net 2 when KiCad loads the board, so it is reported only as `via_dangling`, with
+  no short, under every combination of `shorting_items`, `clearance`, `hole_clearance` and
+  `tracks_crossing` ignored. A measurement needs a via kept on its own net by copper on the other
+  layer (a track of that net ending at the via), so that two nets really meet at the hole.
 - **~~Excluded DRC items vanish from every report.~~ Fixed 2026-11-22**
   (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
   findings (`--severity-exclusions`), keeps them out of the open counts, and reports them in
