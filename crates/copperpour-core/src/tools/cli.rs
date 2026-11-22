@@ -1009,7 +1009,9 @@ pub(crate) mod test_support {
     /// A fake `kicad-cli pcb drc` that behaves as the real one does with a
     /// board that has one unrouted connection: it reports that item unless
     /// the `<stem>.kicad_pro` beside the board it is given sets the
-    /// unconnected-items check to "ignore", and then reports none. Before it
+    /// unconnected-items check to "ignore" (with any spacing), and then
+    /// reports none. With no project file beside the board it fails, so a
+    /// second run whose copy lacks one cannot pass for a counted one. Before it
     /// exits it runs `after` (shell), for a test to change files.
     pub(crate) fn severity_aware_drc_cli(dir: &Path, after: &str) -> PathBuf {
         write_script(
@@ -1019,7 +1021,9 @@ pub(crate) mod test_support {
                 "#!/bin/sh\nall=\"$*\"\nout=''\nboard=''\nwhile [ \"$#\" -gt 0 ]; do\n  \
                  if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; else board=\"$1\"; fi\n  \
                  shift\ndone\n\
-                 if grep -q 'unconnected_items\":\"ignore' \"${{board%.kicad_pcb}}.kicad_pro\" 2>/dev/null; \
+                 pro=\"${{board%.kicad_pcb}}.kicad_pro\"\n\
+                 test -f \"$pro\" || exit 7\n\
+                 if grep -Eq 'unconnected_items\" *: *\"ignore' \"$pro\"; \
                  then items=''; else \
                  items='{{\"type\":\"unconnected_items\",\"severity\":\"error\",\"description\":\"Missing connection between items\",\"items\":[]}}'; fi\n\
                  printf '{{\"violations\":[],\"unconnected_items\":[%s],\"schematic_parity\":[]}}' \"$items\" > \"$out\"\n\
@@ -1317,9 +1321,69 @@ wait
         );
         let report = run_drc(cli.to_str().unwrap(), &board, true).await.unwrap();
         assert!(report.unconnected_items_waiver.is_some(), "{report:?}");
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(1));
         let seen = std::fs::read_to_string(&record).unwrap();
         assert!(seen.contains("--refill-zones"), "{seen}");
         assert!(seen.contains("rules"), "{seen}");
+    }
+
+    /// A project file replaced between reads by one of another shape gives
+    /// an error from the second run, never a panic.
+    #[tokio::test]
+    async fn a_project_of_another_shape_fails_the_second_run_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let project = board.with_extension("kicad_pro");
+        for text in [
+            r#"{"board":"x"}"#,
+            "[1]",
+            r#"{"board":{"design_settings":[]}}"#,
+        ] {
+            std::fs::write(&project, text).unwrap();
+            let error = forced_unconnected_items("unused", &board, &project, false)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("rule_severities"),
+                "{text}: {error:#}"
+            );
+        }
+    }
+
+    /// A FIFO in place of a file is refused at once, through the open
+    /// handle: opening it would otherwise block until a writer appears.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("b.kicad_pro");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo has no memory effects.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(read_regular_file(&fifo, 1024).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A rules file that exists but is not a regular file fails the second
+    /// run, so the category stays unchecked: without the rules the count
+    /// would not be the project's when zones are refilled.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rules_file_that_cannot_be_copied_leaves_the_category_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        std::fs::create_dir(board.with_extension("kicad_dru")).unwrap();
+        let cli = severity_aware_drc_cli(dir.path(), "");
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert!(report.unconnected_items.is_none(), "{report:?}");
+        assert!(report
+            .unconnected_items_diagnostic
+            .as_deref()
+            .is_some_and(|text| text.contains("kicad_dru")));
     }
 
     /// When the project ignores the check and the second run fails, the
@@ -1817,14 +1881,17 @@ async fn run_drc_with(
     apply_parity_evidence(&mut report, &kicad_output, pcb);
     // An empty list from a check the project switched off is not a routed
     // board (step 2b review 3; the SES import had this, plain DRC did not).
-    // The project file is read before and after the run, so a save during
-    // the run cannot turn an unchecked category into a checked zero. A read
-    // that fails does not make the list unchecked: kicad-cli then used its
-    // default severities and ran the check (measured on 10.0.8 with a
-    // truncated file and with one it could not open). Only an empty list is
-    // affected: at "ignore" kicad-cli reports none.
-    let after = unconnected_severity(&project_file).await;
-    let ignored = before == UnconnectedSeverity::Ignore || after == UnconnectedSeverity::Ignore;
+    // kicad-cli reads the project file when it starts, so the read made just
+    // before the run says whether it applied "ignore". A save during the run
+    // does not change what it applied: from "ignore" to "error" the second
+    // run below still counts the items; from "error" to "ignore" the empty
+    // list is a real zero, which a read after the run would have mislabelled
+    // (review 2 of the waiver step). A read that fails does not make the list
+    // unchecked: kicad-cli then used its default severities and ran the
+    // check (measured on 10.0.8 with a truncated file and with one it could
+    // not open). Only an empty list is affected: at "ignore" kicad-cli
+    // reports none.
+    let ignored = before == UnconnectedSeverity::Ignore;
     if ignored && report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
         let ignore_text = format!(
             "{} sets the unconnected-items check to \"ignore\"",
@@ -1852,8 +1919,9 @@ async fn run_drc_with(
                 report.unconnected_items = None;
                 report.unconnected_items_diagnostic = Some(format!(
                     "{ignore_text}, so kicad-cli reports none whether or not the board is \
-                     routed; a second run with the check at \"error\" failed ({error:#}), so \
-                     connectivity was not checked"
+                     routed; a second run with the check at \"error\" failed ({}), so \
+                     connectivity was not checked",
+                    short_error(&error)
                 ));
             }
         }
@@ -1878,6 +1946,19 @@ async fn run_drc_with(
     }
 
     Ok(report)
+}
+
+/// `error`'s outermost message, cut to one line of at most 300 characters:
+/// a kicad-cli failure carries all of kicad-cli's output, which is noise in
+/// a one-line diagnostic.
+fn short_error(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(300).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 /// Run kicad-cli DRC on `pcb` and parse its report; also returns kicad-cli's
@@ -1914,42 +1995,109 @@ async fn forced_unconnected_items(
     project_file: &Path,
     refill_zones: bool,
 ) -> Result<Vec<DrcViolation>> {
-    let metadata = tokio::fs::metadata(project_file).await?;
-    if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
-        anyhow::bail!(
-            "the project file is not a regular file of at most {MAX_PROJECT_FILE_BYTES} bytes"
-        );
-    }
-    let mut project =
-        parse_project_json(&tokio::fs::read(project_file).await?).map_err(anyhow::Error::msg)?;
-    let severities = &mut project["board"]["design_settings"]["rule_severities"];
-    if !severities.is_object() {
-        anyhow::bail!("the project file has no board.design_settings.rule_severities object");
-    }
-    severities["unconnected_items"] = serde_json::json!("error");
+    let bytes = read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES)
+        .await?
+        .with_context(|| format!("{} is gone", project_file.display()))?;
+    let mut project = parse_project_json(&bytes)
+        .map_err(|error| anyhow::anyhow!("{} does not parse: {error}", project_file.display()))?;
+    let severities = project
+        .pointer_mut("/board/design_settings/rule_severities")
+        .and_then(serde_json::Value::as_object_mut)
+        .with_context(|| {
+            format!(
+                "{} has no board.design_settings.rule_severities object",
+                project_file.display()
+            )
+        })?;
+    severities.insert("unconnected_items".to_string(), serde_json::json!("error"));
     let dir = tempfile::Builder::new()
         .prefix("copperpour-drc-")
         .tempdir()?;
     let copy = dir
         .path()
         .join(pcb.file_name().context("board has no file name")?);
-    tokio::fs::copy(pcb, &copy).await?;
+    copy_regular_file(pcb, &copy, MAX_BOARD_FILE_BYTES)
+        .await?
+        .with_context(|| format!("{} is gone", pcb.display()))?;
     tokio::fs::write(
         copy.with_extension("kicad_pro"),
         serde_json::to_vec(&project)?,
     )
-    .await?;
+    .await
+    .context("cannot write the project file for the second run")?;
+    // A rules file that exists but cannot be copied fails the second run:
+    // without it the count would not be the project's when zones are
+    // refilled.
     let rules = pcb.with_extension("kicad_dru");
-    if tokio::fs::metadata(&rules)
-        .await
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PROJECT_FILE_BYTES)
-    {
-        tokio::fs::copy(&rules, copy.with_extension("kicad_dru")).await?;
-    }
+    copy_regular_file(
+        &rules,
+        &copy.with_extension("kicad_dru"),
+        MAX_SETTINGS_FILE_BYTES,
+    )
+    .await?;
     let (report, _) = run_drc_once(cli, &copy, refill_zones, true).await?;
     report
         .unconnected_items
         .context("the second run did not report unconnected items")
+}
+
+/// Open `path` for reading without blocking on a FIFO, and check through the
+/// open handle that it is a regular file of at most `limit` bytes, so a file
+/// replaced after a check by a FIFO or a device link cannot block or fill
+/// memory. `Ok(None)` when it does not exist.
+async fn open_regular_file(path: &Path, limit: u64) -> Result<Option<tokio::fs::File>> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .await
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > limit {
+        anyhow::bail!(
+            "{} is not a regular file of at most {limit} bytes",
+            path.display()
+        );
+    }
+    Ok(Some(file))
+}
+
+/// The contents of `path`, read as [`open_regular_file`] opens it.
+async fn read_regular_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let Some(file) = open_regular_file(path, limit).await? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// Copy `from` to `to`, opened as [`open_regular_file`] opens it. `Ok(None)`
+/// when `from` does not exist.
+async fn copy_regular_file(from: &Path, to: &Path, limit: u64) -> Result<Option<()>> {
+    let Some(file) = open_regular_file(from, limit).await? else {
+        return Ok(None);
+    };
+    let mut destination = tokio::fs::File::create(to)
+        .await
+        .with_context(|| format!("cannot create {}", to.display()))?;
+    tokio::io::copy(
+        &mut tokio::io::AsyncReadExt::take(file, limit),
+        &mut destination,
+    )
+    .await
+    .with_context(|| format!("cannot copy {}", from.display()))?;
+    Ok(Some(()))
 }
 
 /// What a project file says about the unconnected-items check.
@@ -1965,28 +2113,20 @@ enum UnconnectedSeverity {
     Unreadable(String),
 }
 
-/// Larger than any real project file.
-const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Larger than any real project file or custom rules file.
+const MAX_SETTINGS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Larger than any real board file (the largest KiCad demo is 85 MB).
+const MAX_BOARD_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Read `project_file` for [`UnconnectedSeverity`]. It is read only when it
 /// is a regular file of at most 16 MB: a FIFO would block the read, and a
 /// link to a device would fill memory.
 async fn unconnected_severity(project_file: &Path) -> UnconnectedSeverity {
-    let metadata = match tokio::fs::metadata(project_file).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return UnconnectedSeverity::Absent
-        }
-        Err(error) => return UnconnectedSeverity::Unreadable(error.to_string()),
-        Ok(metadata) => metadata,
-    };
-    if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
-        return UnconnectedSeverity::Unreadable(format!(
-            "not a regular file of at most {MAX_PROJECT_FILE_BYTES} bytes"
-        ));
-    }
-    match tokio::fs::read(project_file).await {
-        Err(error) => UnconnectedSeverity::Unreadable(error.to_string()),
-        Ok(bytes) => match parse_project_json(&bytes) {
+    match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
+        Ok(None) => UnconnectedSeverity::Absent,
+        Err(error) => UnconnectedSeverity::Unreadable(format!("{error:#}")),
+        Ok(Some(bytes)) => match parse_project_json(&bytes) {
             Err(error) => UnconnectedSeverity::Unreadable(error),
             Ok(project) => {
                 if project["board"]["design_settings"]["rule_severities"]["unconnected_items"]

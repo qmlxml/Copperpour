@@ -96,3 +96,61 @@ Findings and fixes:
    - The backlog entry now says which cases the live tests cover.
 7. **The second run doubles DRC time on projects at "ignore"** (about 5 minutes in all on vme-wren
    with refill). Not changed: it runs only on such projects, and each run has its own limit.
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer measured on kicad-cli 10.0.8. On vme-wren (a 70 MB board with a `.kicad_dru`), the
+second run took 44 s and 53 s in two runs, using 1.4 GB of memory.
+
+Findings and fixes:
+1. **A rules file that was not a regular file was skipped without notice, while the project file
+   failed the run.** Fixed: a rules file that exists but cannot be copied fails the second run,
+   which leaves the category unchecked and names the file.
+   - The size limit is renamed `MAX_SETTINGS_FILE_BYTES`, since it limits both files.
+   - Test: `a_rules_file_that_cannot_be_copied_leaves_the_category_unchecked`.
+2. **The fake kicad-cli reported the item when the copy had no project file, and matched only
+   compact JSON.** So removing the second run's project file would have passed every test that
+   uses the fake.
+   - Fixed: the fake fails with no project file beside its input, and matches "ignore" with any
+     spacing.
+   - The refill test now also checks the count.
+   - Control: with the second run's project write removed, 5 tests failed.
+3. **Rewriting the severity could panic** on a project file replaced between reads by one of
+   another shape. Fixed: the severities object is found with `pointer_mut` and `as_object_mut`.
+   Test: `a_project_of_another_shape_fails_the_second_run_without_a_panic`.
+4. **The board, rules and project files were checked by path and then opened.** A FIFO in their
+   place blocked a blocking-pool thread with no way out (measured with a FIFO board), and a swap to
+   a device link in between would read without limit.
+   - Fixed: each file is opened once, without blocking on a FIFO (`O_NONBLOCK` on Unix), and checked
+     through the open handle to be a regular file within its limit. It is then read or copied from
+     that handle, with a limit (`open_regular_file`, `read_regular_file`, `copy_regular_file`). The
+     board's limit is 1 GB.
+   - Test: `a_fifo_is_refused_without_blocking`.
+5. **Time.** The second run adds about 45 to 55 s per DRC on a large project at "ignore", and as
+   much on each SES import; the worst case per call is two 600 s limits. No routing loop runs DRC
+   per candidate. Not changed: the second run happens only on projects at "ignore", and each run is
+   limited. A timeout of the second run is reported as a diagnostic, not as a DRC timeout. The
+   import then reads "ran", with connectivity unchecked, which is accurate.
+6. **A real zero was labelled as waived.** When the project changed from "error" to "ignore"
+   during the run, kicad-cli had run the check.
+   - Fixed: only the read made before the run decides, since kicad-cli reads the project file when
+     it starts. The read after the run is removed.
+   - The change from "ignore" to "error" during a run is still counted by the second run
+     (`a_severity_changed_during_the_run_still_gets_the_real_count`).
+7. **A transient failure of the second run's project read gives unchecked.** This fails in the
+   safe direction; the error now names the file.
+8. **The failure text embedded all of kicad-cli's output, and named no file.** Fixed: the
+   diagnostic carries the error's first line, cut to 300 characters (`short_error`), and each step
+   of the second run names the file it was working on.
+9. **Without the live sync, a save in KiCad between the two runs could mix two versions of the
+   board in one report.** Not changed; with `sync_live_board` the board comparison after the run
+   covers both runs. This is the same window the first run already had, made longer.
+
+The reviewer found nothing in these areas:
+- concurrency;
+- recursion;
+- a full disk;
+- symbolic-link rules files;
+- cancellation, which is the same as for the other private-copy callers;
+- Windows paths;
+- other panic paths.
