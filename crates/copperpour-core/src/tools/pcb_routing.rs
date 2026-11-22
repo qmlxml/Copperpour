@@ -1270,7 +1270,7 @@ fn specctra_drc_evidence(
         "unconnected_items_waiver": report.unconnected_items_waiver,
         // Findings the project's DRC exclusions waive, with the user's
         // comment; not counted in the totals below.
-        "excluded_items": report.excluded_json(),
+        "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
         "violations": report.violations.len(),
         "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
         "schematic_parity_violations": report.schematic_parity.as_ref().map(Vec::len),
@@ -3900,6 +3900,7 @@ mod specctra_drc_evidence_tests {
             pos: None,
             items: Vec::new(),
             exclusion_comment: None,
+            excluded_from: None,
         }]
     }
 
@@ -3956,6 +3957,7 @@ mod specctra_drc_evidence_tests {
                 pos: None,
                 items: Vec::new(),
                 exclusion_comment: None,
+                excluded_from: None,
             };
             match category {
                 "violations" => report.violations.push(finding),

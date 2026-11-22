@@ -1325,7 +1325,7 @@ async fn handle_run_design_review(
                     // with the check the project ignores set to "error".
                     "unconnected_items_waiver": report.unconnected_items_waiver,
                     // Findings the project's DRC exclusions waive.
-                    "excluded_items": report.excluded_json(),
+                    "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
                 }));
                 let mut drc = AuditAggregate::new("drc");
                 drc.requested += 1;

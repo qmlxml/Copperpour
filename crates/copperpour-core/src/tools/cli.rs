@@ -232,6 +232,13 @@ pub struct ReportPos {
     pub y: f64,
 }
 
+/// Excluded findings each summary tool lists one by one (about 12 KB at the
+/// 600 bytes per entry measured in review 2 of the exclusions step).
+pub const EXCLUDED_ITEMS_IN_SUMMARIES: usize = 20;
+
+/// Groups of excluded findings (rule, severity, comment) any response lists.
+pub const EXCLUDED_GROUPS_SHOWN: usize = 50;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcViolation {
     pub severity: String,
@@ -255,6 +262,11 @@ pub struct DrcViolation {
     /// gave the exclusion in KiCad. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusion_comment: Option<String>,
+    /// For an excluded item, the report category kicad-cli listed it under
+    /// (`violations`, `unconnected_items` or `schematic_parity`). Not
+    /// serialised; the code uses it in place of guessing from the rule name.
+    #[serde(skip)]
+    pub excluded_from: Option<&'static str>,
 }
 
 /// Everything `kicad-cli pcb drc` reports, not just the part Konnect used to
@@ -330,27 +342,77 @@ impl DrcReport {
             .chain(self.excluded.iter_mut())
     }
 
-    /// The excluded findings as every tool reports them: rule, severity,
-    /// description, the user's comment (`null` when the exclusion has none),
-    /// position and items. The items are what tells two excluded unconnected
-    /// items apart, since their description is always the same. The list is
-    /// complete: `limit` and `severity` filter open findings only.
-    pub fn excluded_json(&self) -> serde_json::Value {
-        serde_json::Value::Array(
-            self.excluded
-                .iter()
-                .map(|v| {
-                    serde_json::json!({
-                        "rule": v.rule,
-                        "severity": v.severity,
-                        "description": v.description,
-                        "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
-                        "pos": v.pos,
-                        "items": v.items,
-                    })
+    /// The excluded findings as every tool reports them, bounded so a project
+    /// with hundreds of exclusions cannot make the response too large for
+    /// the client (review 2 measured 600 bytes per entry, and a 492 KB
+    /// design review with 489 exclusions). Decided 2026-11-22 by the author
+    /// and an independent second opinion in agreement:
+    /// - `count`: every excluded finding;
+    /// - `groups`: counts by rule, severity and comment, largest first, so
+    ///   every reason a finding was waived is shown; at most
+    ///   [`EXCLUDED_GROUPS_SHOWN`], with `groups_truncated`;
+    /// - `items`: up to `limit` findings, errors first, then by rule and
+    ///   position, each with rule, severity, description, comment (`null`
+    ///   when the exclusion has none), position and items (the items tell two
+    ///   excluded unconnected items apart); `shown` and `truncated` say
+    ///   whether any were left out;
+    /// - `full_report`: where the complete list is, when the caller wrote it.
+    pub fn excluded_summary(&self, limit: usize, full_report: Option<&str>) -> serde_json::Value {
+        let mut groups: std::collections::BTreeMap<(&str, &str, Option<&str>), usize> =
+            std::collections::BTreeMap::new();
+        for v in &self.excluded {
+            let comment = v.exclusion_comment.as_deref().filter(|c| !c.is_empty());
+            *groups
+                .entry((v.rule.as_str(), v.severity.as_str(), comment))
+                .or_insert(0) += 1;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let groups_truncated = groups.len() > EXCLUDED_GROUPS_SHOWN;
+        let mut ordered: Vec<&DrcViolation> = self.excluded.iter().collect();
+        let position = |v: &DrcViolation| v.pos.map_or((f64::MAX, f64::MAX), |p| (p.x, p.y));
+        ordered.sort_by(|a, b| {
+            (a.severity != "error")
+                .cmp(&(b.severity != "error"))
+                .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| {
+                    position(a)
+                        .partial_cmp(&position(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .collect(),
-        )
+        });
+        let items: Vec<serde_json::Value> = ordered
+            .iter()
+            .take(limit)
+            .map(|v| {
+                serde_json::json!({
+                    "rule": v.rule,
+                    "severity": v.severity,
+                    "description": v.description,
+                    "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
+                    "pos": v.pos,
+                    "items": v.items,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "count": self.excluded.len(),
+            "groups": groups
+                .iter()
+                .take(EXCLUDED_GROUPS_SHOWN)
+                .map(|((rule, severity, comment), count)| serde_json::json!({
+                    "rule": rule,
+                    "severity": severity,
+                    "comment": comment,
+                    "count": count,
+                }))
+                .collect::<Vec<_>>(),
+            "groups_truncated": groups_truncated,
+            "shown": items.len(),
+            "truncated": items.len() < self.excluded.len(),
+            "items": items,
+            "full_report": full_report,
+        })
     }
 
     pub fn error_count(&self) -> usize {
@@ -1478,9 +1540,63 @@ wait
             rules,
             [("clearance", "error"), ("unconnected_items", "warning")]
         );
-        let listed = report.excluded_json();
+        let listed = &report.excluded_summary(20, None)["items"];
         assert!(listed[1]["comment"].is_null(), "{listed}");
         assert!(listed[0]["items"].is_array());
+    }
+
+    /// The two runs' comparison counts excluded violations too, so an edit
+    /// between the runs that only adds an excluded finding is seen. Treating
+    /// the reports as equal would be right only if the excluded findings
+    /// matched as well.
+    #[test]
+    fn the_run_comparison_sees_excluded_violations() {
+        let raw = |excluded: bool| {
+            serde_json::json!({"violations": [{"type": "clearance", "severity": "error",
+                "description": "c", "excluded": excluded, "items": []}]})
+        };
+        let open = parse_drc_report(&raw(false)).unwrap();
+        let excluded = parse_drc_report(&raw(true)).unwrap();
+        let none = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        assert_ne!(comparable_findings(&excluded), comparable_findings(&none));
+        assert_ne!(comparable_findings(&excluded), comparable_findings(&open));
+    }
+
+    /// The listing is bounded: every excluded finding is counted and grouped
+    /// by its reason, and at most `limit` are listed, errors first, with the
+    /// cut declared. Listing all would be right only while the response fits
+    /// the client, which 489 entries (293 KB) did not in review 2.
+    #[test]
+    fn the_excluded_listing_is_bounded_and_counts_every_finding() {
+        let finding = |rule: &str, severity: &str, comment: &str| DrcViolation {
+            severity: severity.into(),
+            description: String::new(),
+            rule: rule.into(),
+            pos: None,
+            items: Vec::new(),
+            exclusion_comment: Some(comment.into()),
+            excluded_from: Some("violations"),
+        };
+        let mut report = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        for _ in 0..30 {
+            report
+                .excluded
+                .push(finding("silk_overlap", "warning", "bulk"));
+        }
+        report.excluded.push(finding("clearance", "error", ""));
+        let summary = report.excluded_summary(5, Some("/tmp/report.json"));
+        assert_eq!(summary["count"], 31);
+        assert_eq!(summary["shown"], 5);
+        assert_eq!(summary["truncated"], true);
+        assert_eq!(
+            summary["items"][0]["rule"], "clearance",
+            "errors first: {summary}"
+        );
+        assert!(summary["items"][0]["comment"].is_null());
+        assert_eq!(summary["groups"][0]["count"], 30);
+        assert_eq!(summary["groups"][1]["rule"], "clearance");
+        assert_eq!(summary["groups_truncated"], false);
+        assert_eq!(summary["full_report"], "/tmp/report.json");
     }
 
     /// The project changes from "error" to "ignore" during the run. The read
@@ -2106,22 +2222,24 @@ async fn run_drc_with(
                 let excluded: Vec<DrcViolation> = forced
                     .excluded
                     .into_iter()
-                    .filter(|item| item.rule == "unconnected_items")
+                    .filter(|item| item.excluded_from == Some("unconnected_items"))
                     .collect();
                 forced
                     .unconnected_items
                     .map(|items| (items, excluded))
                     .context("the second run did not report unconnected items")
             });
+        // If kicad-cli applied "error" after all (the project was saved at
+        // "ignore" during the run), the first run already listed the excluded
+        // unconnected items. They are dropped either way: on success the
+        // second run's list replaces them, so none is counted twice; on
+        // failure the category is unchecked, and a partial list at the
+        // copy's severity would contradict that.
+        report
+            .excluded
+            .retain(|item| item.excluded_from != Some("unconnected_items"));
         match forced {
             Ok((mut items, excluded)) => {
-                // If kicad-cli applied "error" after all (the project was
-                // saved at "ignore" during the run), the first run already
-                // listed the excluded unconnected items; the second run's
-                // list replaces them, so none is counted twice.
-                report
-                    .excluded
-                    .retain(|item| item.rule != "unconnected_items");
                 report.excluded.extend(excluded);
                 // Both lists get the project's reporting severity, not the
                 // copy's "error".
@@ -2129,7 +2247,7 @@ async fn run_drc_with(
                     report
                         .excluded
                         .iter_mut()
-                        .filter(|item| item.rule == "unconnected_items"),
+                        .filter(|item| item.excluded_from == Some("unconnected_items")),
                 ) {
                     item.severity = "warning".to_string();
                 }
@@ -2271,14 +2389,34 @@ async fn forced_drc(
 /// footprint-library checks (`lib_footprint_*`): a private copy without the
 /// project's footprint library table reports those differently (measured on
 /// ecc83 and video in review 3 of the waiver step), and nothing else.
-fn comparable_findings(report: &DrcReport) -> std::collections::BTreeMap<(String, String), usize> {
+fn comparable_findings(
+    report: &DrcReport,
+) -> std::collections::BTreeMap<(bool, String, String), usize> {
     let mut counts = std::collections::BTreeMap::new();
-    for violation in &report.violations {
+    // Open violations, and excluded ones from the same category, so an edit
+    // between the runs that adds or removes only excluded findings is seen
+    // too. Excluded unconnected items differ by design (the first run at
+    // "ignore" has none), and the copy has no schematic, so excluded parity
+    // findings are left out.
+    let excluded = report
+        .excluded
+        .iter()
+        .filter(|item| item.excluded_from == Some("violations"));
+    for (is_excluded, violation) in report
+        .violations
+        .iter()
+        .map(|v| (false, v))
+        .chain(excluded.map(|v| (true, v)))
+    {
         if violation.rule.starts_with("lib_footprint") {
             continue;
         }
         *counts
-            .entry((violation.rule.clone(), violation.severity.clone()))
+            .entry((
+                is_excluded,
+                violation.rule.clone(),
+                violation.severity.clone(),
+            ))
             .or_insert(0) += 1;
     }
     counts
@@ -2599,14 +2737,18 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
                 .as_bool()
                 .unwrap_or(false)
                 .then(|| v["comment"].as_str().unwrap_or("").to_string()),
+            excluded_from: None,
         }
     }
     let mut excluded = Vec::new();
-    let mut category = |key: &str| -> Option<Vec<DrcViolation>> {
+    // `"excluded"` counts only as the boolean true kicad-cli writes; any
+    // other value leaves the finding open, which errs toward counting it.
+    let mut category = |key: &'static str| -> Option<Vec<DrcViolation>> {
         let mut open = Vec::new();
         for v in raw.get(key)?.as_array()? {
-            let finding = violation(v);
+            let mut finding = violation(v);
             if finding.exclusion_comment.is_some() {
+                finding.excluded_from = Some(key);
                 excluded.push(finding);
             } else {
                 open.push(finding);
@@ -4199,7 +4341,11 @@ mod drc_parse_tests {
 
         // Three of the stripped board's items listed in the project's DRC
         // exclusions, with a comment, in KiCad's form ([key, comment]): they
-        // are reported apart, and the open count drops by three.
+        // are reported apart, and the open count drops by three. The key is
+        // built from the first item's position and the first two UUIDs; it
+        // matches these ecc83 items, but review 2 found 12 of 499 items on a
+        // stripped cm5_minima it did not match (cause not established), so
+        // the test does not rely on it beyond this board.
         let stripped = tmp.path().join("ecc83-pp.kicad_pcb");
         set(&mut project, "error");
         std::fs::write(stripped.with_extension("kicad_pro"), project.to_string()).unwrap();
@@ -5541,6 +5687,7 @@ mod drc_ownership_tests {
                     "uuid": UNKNOWN
                 }))],
                 exclusion_comment: None,
+                excluded_from: None,
             });
         assert!(!report.schematic_parity.as_ref().unwrap().is_empty());
         enrich_drc_items(&mut report, BOARD);
