@@ -69,3 +69,46 @@ Findings and fixes:
    - The design review's and the readiness check's messages for a category that was not checked
      are now one function each (`missing_drc_category_message`, `missing_drc_category_issue`). The
      design review's is tested directly (`an_ignored_unconnected_check_is_named_in_the_review`).
+
+## Review 2 (robustness) and fix pass 2
+
+The reviewer measured on kicad-cli 10.0.8, on copies of the ecc83 demo with all 59 segments
+removed, so that kicad-cli reports 14 unconnected items at "error". It drove the built server over
+stdio.
+
+Findings and fixes:
+1. **A project file kicad-cli accepts but this crate's parser rejected gave a false checked zero
+   (medium, measured end to end).** kicad-cli skips a UTF-8 byte-order mark and allows `//`
+   comments, and still applies "ignore". serde_json rejected both forms, so a project file written
+   with a byte-order mark made `run_drc` report 0 unconnected items on a board with 14.
+   - Fixed: `parse_project_json` reads the file as kicad-cli does.
+   - A file that exists but still cannot be read is no longer taken for "not ignored". An empty
+     list is then reported as unchecked, with a diagnostic saying the severity could not be read.
+   - Test: `a_project_file_is_read_as_kicad_cli_reads_it`, covering:
+     - a byte-order mark;
+     - comments before, after and inside the JSON;
+     - `//` inside a string;
+     - a truncated file.
+2. **The project file was read only after kicad-cli finished, so a save during the run gave a false
+   checked zero (low to medium, measured with a wrapper).**
+   - Fixed: the file is read before and after the run. An empty list is unchecked if either read
+     says "ignore" or could not be read.
+   - Test: `a_severity_changed_during_the_run_is_still_unchecked`, where a fake kicad-cli rewrites
+     the project from "ignore" to "error" as it ends, with a control run in which both reads say
+     "error". The test failed with the read before the run removed.
+3. **The read had no file-type or size check (low, measured).** A FIFO made the call never return,
+   and a link to `/dev/zero` filled memory; kicad-cli reads the same file first, which limits when
+   this is reached.
+   - Fixed: the file is read only when it is a regular file of at most 16 MB; otherwise it counts
+     as unreadable.
+   - Test: `a_project_file_that_is_a_device_is_not_read`.
+   - kicad-cli itself filling the disk from a project file that links to `/dev/zero` is outside
+     this change.
+
+The reviewer found nothing in these areas:
+- a board path that is a symbolic link, where kicad-cli and the code read the same file;
+- extensions and letter case;
+- the private-copy callers, where the diagnostic never names a temporary path;
+- kicad-cli writing the project file, which it does not;
+- the cost of the check;
+- the new fake-kicad-cli test leaving processes behind.
