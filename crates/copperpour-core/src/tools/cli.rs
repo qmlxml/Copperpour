@@ -1016,7 +1016,7 @@ pub(crate) mod test_support {
             dir,
             "fake-kicad-cli",
             &format!(
-                "#!/bin/sh\nout=''\nboard=''\nwhile [ \"$#\" -gt 0 ]; do\n  \
+                "#!/bin/sh\nall=\"$*\"\nout=''\nboard=''\nwhile [ \"$#\" -gt 0 ]; do\n  \
                  if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; else board=\"$1\"; fi\n  \
                  shift\ndone\n\
                  if grep -q 'unconnected_items\":\"ignore' \"${{board%.kicad_pcb}}.kicad_pro\" 2>/dev/null; \
@@ -1292,6 +1292,34 @@ wait
         let items = report.unconnected_items.as_ref().expect("a count");
         assert_eq!(items[0].severity, "error");
         assert!(report.unconnected_items_waiver.is_none());
+    }
+
+    /// The second run gets the caller's refill flag, and the board's custom
+    /// rules file beside its copy: with zones refilled, a zone-connection
+    /// rule changes what the refill connects (measured in review 1).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_second_run_gets_the_refill_flag_and_the_rules_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        std::fs::write(board.with_extension("kicad_dru"), "(version 1)").unwrap();
+        let record = dir.path().join("second-run");
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!(
+                "case \"$board\" in */copperpour-drc-*) \
+                 echo \"$all\" > \"{record}\"; \
+                 test -f \"${{board%.kicad_pcb}}.kicad_dru\" && echo rules >> \"{record}\";; esac",
+                record = record.display()
+            ),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, true).await.unwrap();
+        assert!(report.unconnected_items_waiver.is_some(), "{report:?}");
+        let seen = std::fs::read_to_string(&record).unwrap();
+        assert!(seen.contains("--refill-zones"), "{seen}");
+        assert!(seen.contains("rules"), "{seen}");
     }
 
     /// When the project ignores the check and the second run fails, the
@@ -1803,10 +1831,11 @@ async fn run_drc_with(
             project_file.display()
         );
         // The count kicad-cli computes with the check at "error", from a
-        // private copy that differs from the project in that one value.
-        // Connectivity comes from the board file alone, so the copy's count
-        // is the project's (decided with the second opinion; see
-        // docs/development/2026-11-22-00-DRC_waived_unconnected_items.md).
+        // private copy of the board with the project file (that one value
+        // changed) and the custom rules file beside it. The rules matter
+        // when zones are refilled: a zone-connection rule changes what the
+        // refill connects (measured in review 1). Decided with the second
+        // opinion; see docs/development/2026-11-22-00-DRC_waived_unconnected_items.md.
         match forced_unconnected_items(cli, pcb, &project_file, refill_zones).await {
             Ok(mut items) => {
                 for item in &mut items {
@@ -1876,8 +1905,9 @@ async fn run_drc_once(
 
 /// The unconnected items of `pcb` with the check at "error": DRC on a private
 /// copy of the board beside a copy of `project_file` with only that severity
-/// changed. kicad-cli is killed past its limit; nothing is written beside
-/// the user's board.
+/// changed, and a copy of the board's `.kicad_dru` if there is one.
+/// kicad-cli is killed past its limit; nothing is written beside the user's
+/// board.
 async fn forced_unconnected_items(
     cli: &str,
     pcb: &Path,
@@ -1909,6 +1939,13 @@ async fn forced_unconnected_items(
         serde_json::to_vec(&project)?,
     )
     .await?;
+    let rules = pcb.with_extension("kicad_dru");
+    if tokio::fs::metadata(&rules)
+        .await
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_PROJECT_FILE_BYTES)
+    {
+        tokio::fs::copy(&rules, copy.with_extension("kicad_dru")).await?;
+    }
     let (report, _) = run_drc_once(cli, &copy, refill_zones, true).await?;
     report
         .unconnected_items
@@ -3733,6 +3770,36 @@ mod drc_parse_tests {
             before.len(),
             after.len(),
             "the second run wrote beside the board"
+        );
+
+        // The routed board with a rule that stops zones connecting to pads,
+        // checked with zones refilled: the rules file must reach the second
+        // run (6 against 0 without it, measured in review 1).
+        let routed = tmp.path().join("routed");
+        std::fs::create_dir(&routed).unwrap();
+        let board = routed.join("ecc83-pp.kicad_pcb");
+        std::fs::copy(demo.join("ecc83-pp.kicad_pcb"), &board).unwrap();
+        std::fs::write(
+            board.with_extension("kicad_dru"),
+            r#"(version 1)
+(rule no_pad_zones (constraint zone_connection none) (condition "A.Type == 'Pad'"))
+"#,
+        )
+        .unwrap();
+        set(&mut project, "error");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &board, true).await.unwrap();
+        let expected = at_error.unconnected_items.as_ref().unwrap().len();
+        assert!(
+            expected > 0,
+            "the rule leaves pads unconnected after the refill"
+        );
+        set(&mut project, "ignore");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let waived = run_drc(&cli, &board, true).await.unwrap();
+        assert_eq!(
+            waived.unconnected_items.as_ref().map(Vec::len),
+            Some(expected)
         );
     }
 

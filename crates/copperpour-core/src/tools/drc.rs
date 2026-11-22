@@ -617,6 +617,33 @@ mod tests {
         }
     }
 
+    /// Both DRC tools carry `unconnected_items_waiver` when the project
+    /// waives unconnected items and the second run counted them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_waived_count_is_reported_with_its_waiver() {
+        for tool in ["run_drc", "get_drc_violations"] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("clock.kicad_pcb");
+            std::fs::write(&board, OLD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+            )
+            .unwrap();
+            let executable = cli::test_support::severity_aware_drc_cli(dir.path(), "");
+            let result = call(tool, &board, "", &executable, json!({})).await;
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(result["unconnected_items"], 1, "{tool}: {result}");
+            assert!(
+                result["unconnected_items_waiver"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("ignore")),
+                "{tool}: {result}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn served_file_only_drc_does_not_require_ipc_or_save() {
         for tool in ["run_drc", "get_drc_violations"] {

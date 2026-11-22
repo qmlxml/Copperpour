@@ -1107,13 +1107,17 @@ async fn candidate_drc(
     let mut report = cli::run_drc_on_private_copy(cli_path, &copy, false).await?;
     // `run_drc_on_private_copy` sees the project file copied beside the
     // candidate; the message names the source project's file instead.
+    // The runner's texts name the copy's project file, in a folder removed
+    // when this call returns; the caller knows the source project's file.
     let copied_project = copy.with_extension("kicad_pro");
-    let connectivity_diagnostic = report.unconnected_items_diagnostic.take().map(|text| {
+    let to_source = |text: String| {
         text.replace(
             &*copied_project.to_string_lossy(),
             &source.with_extension("kicad_pro").to_string_lossy(),
         )
-    });
+    };
+    report.unconnected_items_waiver = report.unconnected_items_waiver.take().map(to_source);
+    let connectivity_diagnostic = report.unconnected_items_diagnostic.take().map(to_source);
     if report.schematic_parity.is_none() {
         report.schematic_parity_diagnostic = Some(
             "schematic parity is not checked for an SES candidate: its DRC runs on a temporary \

@@ -1321,6 +1321,9 @@ async fn handle_run_design_review(
                     "design_rule_violations": report.violations.len(),
                     "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
                     "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
+                    // Where waived unconnected items come from: a second run
+                    // with the check the project ignores set to "error".
+                    "unconnected_items_waiver": report.unconnected_items_waiver,
                 }));
                 let mut drc = AuditAggregate::new("drc");
                 drc.requested += 1;
@@ -3253,7 +3256,7 @@ mod net_resolution_tests {
 /// is null for one of two reasons, and the fix is different: an older
 /// kicad-cli, or no schematic beside the board for it to compare against
 /// (#516). Unconnected items are null also when the project set that check
-/// to "ignore".
+/// to "ignore" and the second DRC run that counts them failed.
 fn missing_drc_category_message(missing: &str, report: &cli::DrcReport) -> String {
     match (
         missing,

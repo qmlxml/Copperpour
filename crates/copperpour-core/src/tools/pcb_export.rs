@@ -1146,8 +1146,8 @@ async fn handle_get_drc_violations(
         "categories_not_reported": report.missing_categories(),
         "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
         // Present only when unconnected items are null because the project
-        // set that check to "ignore": an empty list then is not a routed
-        // board.
+        // set that check to "ignore" and the second run that counts them
+        // failed.
         "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
         // Present when the project waives unconnected items: the count
         // comes from a second run with the check at "error".

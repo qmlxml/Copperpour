@@ -54,3 +54,45 @@ Tests:
   severity left at "ignore", it failed (0 against 14).
 - The existing `an_ignored_unconnected_check_is_reported_as_unchecked` (`drc.rs`) now covers the
   failed second run, since its fake kicad-cli cannot answer it; its comment says so.
+
+## Review 1 (implementation) and fix pass 1
+
+The reviewer compared the unconnected count of the project at "error" with the forced copy's on
+kicad-cli 10.0.8:
+- ecc83, routed and with its tracks removed;
+- video and tiny_tapeout with their tracks removed, the second with net ties;
+- royalblue54L_feather with its tracks removed and net ties, with and without refill;
+- openair-max, with net ties;
+- vme-wren, which has a `.kicad_dru`.
+
+All counts matched. Re-serialising the project file changed nothing kicad-cli reads.
+
+Findings and fixes:
+1. **With zones refilled, a custom rules file changes the count, and it was not copied
+   (medium-high, measured).** A zone-connection rule in `.kicad_dru` (pads not connected to zones)
+   gave 6 unconnected items on the project with `--refill-zones`, and 0 on the copy.
+   - Exposed: `run_drc` and `get_drc_violations` with `refill_zones` and without the live sync.
+     The readiness check, the design review and the SES import pass no refill.
+   - Fixed: the board's `.kicad_dru` is copied beside the private copy, when it is a regular file
+     of at most 16 MB. The code comment and this log no longer say the copy differs from the
+     project in one value only.
+   - Tests:
+     - `the_second_run_gets_the_refill_flag_and_the_rules_file`;
+     - a second case in the live test: the routed ecc83 board with that rule, refilled. It failed
+       without the rules copy (0 against 6).
+2. **The SES import's evidence named the deleted temporary project file in the waiver text.**
+   Fixed: the waiver text, like the diagnostic, names the source project's file.
+3. **A routed board at "ignore" gave READY with nothing saying the check is waived**, where the
+   decision said "READY with a note". Fixed: the readiness check's `drc` summary carries
+   `unconnected_items_waiver`.
+4. **The design review did not say where waived items come from.** Fixed: its DRC summary carries
+   the waiver text.
+5. **Comments out of date** in `manufacturing.rs`, `design_review.rs`, `verification.rs` and
+   `pcb_export.rs`: they now say the count is null only when the second run failed.
+6. **Test gaps.**
+   - New test `a_waived_count_is_reported_with_its_waiver` checks the waiver field through both
+     DRC tools.
+   - The refill test above checks that the flag reaches the second run.
+   - The backlog entry now says which cases the live tests cover.
+7. **The second run doubles DRC time on projects at "ignore"** (about 5 minutes in all on vme-wren
+   with refill). Not changed: it runs only on such projects, and each run has its own limit.

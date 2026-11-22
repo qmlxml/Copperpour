@@ -329,7 +329,8 @@ async fn handle_run_drc(
             "zone_refill_source": provenance.zone_refill_source,
             "design_rule_violations": report.violations.len(),
             // Null, not zero, when this kicad-cli did not report the category,
-            // or when the project sets the check to "ignore":
+            // or when the project sets the check to "ignore" and the second run
+            // that counts them failed:
             // "none found" and "never asked" are different answers.
             "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
             "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
@@ -339,8 +340,8 @@ async fn handle_run_drc(
             // is not a checked zero (#516).
             "schematic_parity_diagnostic": report.schematic_parity_diagnostic,
             // Present only when unconnected items are null because the
-            // project set that check to "ignore": an empty list then is not
-            // a routed board.
+            // project set that check to "ignore" and the second run that
+            // counts them failed.
             "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
             // Present when the project waives unconnected items: the count
             // comes from a second run with the check at "error".

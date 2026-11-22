@@ -570,9 +570,9 @@ fn midpoint_failure(error: copperpour_ipc::IpcFailure) -> CallToolResult {
 /// The readiness issue and fix for a DRC category `missing` from `report`.
 /// Two different fixes hide behind a null parity count: an older kicad-cli,
 /// or no schematic beside the board (#516). Unconnected items are null also
-/// when the project set that check to "ignore"; the fix names "error" only,
-/// since this check turns only error-level findings into issues, and at
-/// "warning" unconnected items would not block the verdict.
+/// when the project set that check to "ignore" and the second DRC run that
+/// counts them failed; the fix names "error", the severity at which the
+/// first run counts them itself.
 fn missing_drc_category_issue(missing: &str, report: &cli::DrcReport) -> (String, &'static str) {
     match (
         missing,
@@ -1605,6 +1605,9 @@ async fn handle_validate_for_manufacturing(
                 "design_rule_violations": report.violations.len(),
                 "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
                 "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),
+                // The note a READY verdict carries when the project waives
+                // unconnected items and the second run found none.
+                "unconnected_items_waiver": report.unconnected_items_waiver,
             })
         }
         Err(error) => {
