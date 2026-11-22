@@ -319,13 +319,38 @@ impl DrcReport {
             .chain(self.schematic_parity.iter().flatten())
     }
 
-    /// Every finding across every category, mutably — the enrichment pass
-    /// walks this so no category can be left behind (#413).
+    /// Every finding across every category, mutably, excluded findings
+    /// included — the enrichment pass walks this so no category can be left
+    /// behind (#413). Unlike [`DrcReport::all`], which counts open findings.
     fn all_mut(&mut self) -> impl Iterator<Item = &mut DrcViolation> {
         self.violations
             .iter_mut()
             .chain(self.unconnected_items.iter_mut().flatten())
             .chain(self.schematic_parity.iter_mut().flatten())
+            .chain(self.excluded.iter_mut())
+    }
+
+    /// The excluded findings as every tool reports them: rule, severity,
+    /// description, the user's comment (`null` when the exclusion has none),
+    /// position and items. The items are what tells two excluded unconnected
+    /// items apart, since their description is always the same. The list is
+    /// complete: `limit` and `severity` filter open findings only.
+    pub fn excluded_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.excluded
+                .iter()
+                .map(|v| {
+                    serde_json::json!({
+                        "rule": v.rule,
+                        "severity": v.severity,
+                        "description": v.description,
+                        "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
+                        "pos": v.pos,
+                        "items": v.items,
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn error_count(&self) -> usize {
@@ -1421,6 +1446,43 @@ wait
             .is_some_and(|text| text.contains("differ")));
     }
 
+    /// At "ignore", excluded findings are taken from the first run, and the
+    /// excluded unconnected items from the second run only, at the
+    /// project's reporting severity. Here both runs report one excluded
+    /// clearance error and one excluded unconnected item, as when kicad-cli
+    /// applied "error" because the file was saved during the run: two
+    /// excluded findings result, not three or four.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn excluded_items_at_ignore_are_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            r#"printf '%s' '{"violations":[{"type":"clearance","severity":"error","description":"c","excluded":true,"comment":"ok","items":[]}],"unconnected_items":[{"type":"unconnected_items","severity":"error","description":"Missing connection between items","excluded":true,"comment":"","items":[]}],"schematic_parity":[]}' > "$out""#,
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(
+            report.unconnected_items.as_ref().map(Vec::len),
+            Some(0),
+            "{report:?}"
+        );
+        let rules: Vec<(&str, &str)> = report
+            .excluded
+            .iter()
+            .map(|item| (item.rule.as_str(), item.severity.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            [("clearance", "error"), ("unconnected_items", "warning")]
+        );
+        let listed = report.excluded_json();
+        assert!(listed[1]["comment"].is_null(), "{listed}");
+        assert!(listed[0]["items"].is_array());
+    }
+
     /// The project changes from "error" to "ignore" during the run. The read
     /// after the run says "ignore", so the second run counts the items: if
     /// kicad-cli read the file after the save, it applied "ignore" and its
@@ -1575,7 +1637,17 @@ wait
             .map(|item| item.exclusion_comment.as_deref().unwrap())
             .collect();
         assert_eq!(comments, ["checked by hand", "test pad"]);
-        assert!(drc_args("o", false, "b").contains(&"--severity-exclusions"));
+        // All three: with `--severity-exclusions` alone kicad-cli reports
+        // only the excluded findings, so every board would look clean
+        // (measured on 10.0.8 in review 1).
+        let args = drc_args("o", false, "b");
+        for flag in [
+            "--severity-error",
+            "--severity-warning",
+            "--severity-exclusions",
+        ] {
+            assert!(args.contains(&flag), "{flag}");
+        }
     }
 
     /// kicad-cli takes its arguments as text. A board path that is not
@@ -2043,8 +2115,22 @@ async fn run_drc_with(
             });
         match forced {
             Ok((mut items, excluded)) => {
+                // If kicad-cli applied "error" after all (the project was
+                // saved at "ignore" during the run), the first run already
+                // listed the excluded unconnected items; the second run's
+                // list replaces them, so none is counted twice.
+                report
+                    .excluded
+                    .retain(|item| item.rule != "unconnected_items");
                 report.excluded.extend(excluded);
-                for item in &mut items {
+                // Both lists get the project's reporting severity, not the
+                // copy's "error".
+                for item in items.iter_mut().chain(
+                    report
+                        .excluded
+                        .iter_mut()
+                        .filter(|item| item.rule == "unconnected_items"),
+                ) {
                     item.severity = "warning".to_string();
                 }
                 report.unconnected_items = Some(items);
@@ -2072,7 +2158,11 @@ async fn run_drc_with(
     //
     // A report with nothing to annotate does not pay for the board re-read and
     // parse: a clean board is the common case.
-    if report.all().any(|violation| !violation.items.is_empty()) {
+    if report
+        .all()
+        .chain(report.excluded.iter())
+        .any(|violation| !violation.items.is_empty())
+    {
         match tokio::fs::read_to_string(pcb).await {
             Ok(source) => enrich_drc_items(&mut report, &source),
             Err(error) => {
@@ -4149,6 +4239,12 @@ mod drc_parse_tests {
             .excluded
             .iter()
             .all(|item| item.exclusion_comment.as_deref() == Some("intended")));
+        // Excluded findings get the same ownership pass as open ones.
+        assert!(excluded
+            .excluded
+            .iter()
+            .flat_map(|finding| &finding.items)
+            .all(|item| item.ownership_status.is_some()));
     }
 
     /// Live, against KiCad's own ecc83 demo: with its schematic beside the

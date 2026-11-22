@@ -51,8 +51,9 @@ are therefore passed unconditionally.
 - **Responses.**
   - `run_drc`, `get_drc_violations` and the report file list the excluded findings with rule,
     severity, description, comment and position.
-  - The readiness check and the design review give counts.
+  - The readiness check lists them, and the design review gives a count.
   - The SES import's DRC evidence lists rule, severity and comment.
+  - (Fix pass 1 made every response use one listing, `DrcReport::excluded_json`.)
 
 Tests:
 - `excluded_findings_are_split_out_with_their_comment` (unit). It failed with the parser
@@ -86,3 +87,53 @@ verdict and are listed. It used to say they were not reported yet.
 
 Test: `an_excluded_error_is_listed_and_does_not_block`. It failed with the parser counting
 excluded findings as open.
+
+## Review 1 (implementation) and fix pass 1
+
+The reviewer measured on kicad-cli 10.0.8 that the open counts with the three flags equal the
+counts without flags, by (type, severity), on five demos: cm5_minima, ecc83, video, pic_programmer
+and complex_hierarchy. cm5_minima's project carries 5 real exclusions, which are now reported.
+`included_severities` in kicad-cli's report reads `["error","warning","exclusion"]` with the flags.
+The comparison is saved as `scripts/measure_drc_exclusion_flags.py`, to run after a KiCad upgrade;
+its first run gave equal counts on cm5_minima and ecc83.
+
+Findings and fixes:
+1. **The unit test checked only `--severity-exclusions`.**
+   - With that flag alone, kicad-cli reports only the excluded findings (measured), so every
+     board would look clean, and only an ignored live test would notice.
+   - Fixed: the test checks all three flags and says why.
+2. **The readiness test accepted NEEDS REVIEW**, so it did not hold the decision. Fixed: it
+   asserts READY.
+3. **Excluded findings got no ownership details.**
+   - `DrcReport::all_mut`, which the ownership pass and the unavailable marking walk, left out
+     `excluded`.
+   - The check that skips the board read when no finding has items looked at open findings only.
+   - Fixed: both include excluded findings; `all()`, used for counts, still does not. The live test
+     asserts an ownership status on every excluded item.
+4. **The listings could not tell excluded unconnected items apart.**
+   - Their description is always the same, and the readiness listing had no position or items.
+   - Fixed: one listing, `DrcReport::excluded_json`, used by every response, gives rule, severity,
+     description, comment, position and items.
+5. **An exclusion without a comment was `""` in three responses and `null` in one.** Fixed:
+   `null` everywhere, in the shared listing.
+6. **The migration note named the wrong keys for the report file, and did not name
+   `excluded_unconnected_items`.** Fixed, in the note and in `tool-directory.md`.
+7. **The second run's excluded items had no test.** Added
+   `excluded_items_at_ignore_are_listed_once`. It failed with the filter to unconnected items
+   removed (the clearance finding was listed twice), and failed again with fix 8 removed.
+8. **Excluded unconnected items could be counted twice.**
+   - This happened when the project was saved at "ignore" during the run, so that kicad-cli
+     applied "error" and every item was excluded: both runs listed them.
+   - Fixed: the second run's list replaces the first run's excluded unconnected items.
+9. **Excluded unconnected items from the second run kept the copy's "error".** Fixed: they get
+   "warning", as the open ones from that run do.
+10. **An empty excluded list is not confirmed by kicad-cli's `included_severities`.** Not changed.
+    - An unknown flag makes kicad-cli fail outright, so the only remaining case is a release that
+      accepts the flag and reports nothing.
+    - Copperpour supports KiCad 10, and the saved script checks that after an upgrade.
+    - Recorded in `docs/BACKLOG.md`.
+11. **The excluded list has no `limit`.** It is documented as complete. Projects carry few
+    exclusions, and a reader who cannot see all of them could not check the READY that rests on
+    them.
+12. **The design review gave only a count.** Fixed by the shared listing.
+13. **The Implementation section said readiness gives a count.** Corrected.

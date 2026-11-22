@@ -56,6 +56,14 @@ Each entry names where it was found, what is wrong, and the condition that close
   (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
   findings (`--severity-exclusions`), keeps them out of the open counts, and reports them with the
   user's comment in `excluded_items`. Measured on kicad-cli 10.0.8.
+- **An empty `excluded_items` list is not confirmed by kicad-cli** (review 1 of
+  `docs/development/2026-11-22-01-DRC_excluded_items.md`, read only): kicad-cli's report names the
+  severities it included in `included_severities`, and the parser does not check that it contains
+  `"exclusion"`. A kicad-cli that accepted the flag and reported nothing for it would give an
+  empty list that looks checked. `scripts/measure_drc_exclusion_flags.py` checks this by hand after
+  an upgrade. Closing condition: the parser reports the exclusions as unchecked when the key lacks
+  `"exclusion"`, or a recorded decision. The same report's `ignored_checks` key may close the entry
+  on other ignored checks above (measured present in review 1).
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

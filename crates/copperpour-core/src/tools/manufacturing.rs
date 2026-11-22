@@ -1620,12 +1620,7 @@ async fn handle_validate_for_manufacturing(
                 // comment or null, so READY never rests on a finding the
                 // reader cannot see (decided 2026-11-22 by the author and an
                 // independent second opinion in agreement).
-                "excluded_items": report.excluded.iter().map(|v| json!({
-                    "rule": v.rule,
-                    "severity": v.severity,
-                    "description": v.description,
-                    "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
-                })).collect::<Vec<_>>(),
+                "excluded_items": report.excluded_json(),
                 "excluded_unconnected_items": report
                     .excluded
                     .iter()
@@ -3104,7 +3099,7 @@ mod readiness_evidence_tests {
             }
             other => panic!("expected text content, got {other:?}"),
         };
-        assert_ne!(body["verdict"], "NOT READY", "{body}");
+        assert_eq!(body["verdict"], "READY", "{body}");
         let excluded = &body["drc"]["excluded_items"];
         assert_eq!(excluded.as_array().map(Vec::len), Some(1), "{body}");
         assert_eq!(excluded[0]["rule"], "clearance");
