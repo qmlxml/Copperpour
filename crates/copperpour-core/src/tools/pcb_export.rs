@@ -1152,6 +1152,15 @@ async fn handle_get_drc_violations(
         // Present when the project waives unconnected items: the count
         // comes from a second run with the check at "error".
         "unconnected_items_waiver": report.unconnected_items_waiver,
+        // Findings the project's DRC exclusions waive, with the user's comment:
+        // shown so a waiver is not hidden, and not counted above.
+        "excluded_items": report.excluded.iter().map(|v| json!({
+            "rule": v.rule,
+            "severity": v.severity,
+            "description": v.description,
+            "comment": v.exclusion_comment,
+            "pos": v.pos,
+        })).collect::<Vec<_>>(),
         "filtered_count": filtered.len(),
         "severity_filter": severity_filter,
         "violations": filtered.iter().map(|v| json!({

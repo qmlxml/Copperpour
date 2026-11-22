@@ -1324,6 +1324,8 @@ async fn handle_run_design_review(
                     // Where waived unconnected items come from: a second run
                     // with the check the project ignores set to "error".
                     "unconnected_items_waiver": report.unconnected_items_waiver,
+                    // Findings the project's DRC exclusions waive.
+                    "excluded_items": report.excluded.len(),
                 }));
                 let mut drc = AuditAggregate::new("drc");
                 drc.requested += 1;
@@ -3290,6 +3292,7 @@ mod missing_drc_category_tests {
             schematic_parity_diagnostic: None,
             unconnected_items_diagnostic: unconnected.map(str::to_string),
             unconnected_items_waiver: None,
+            excluded: Vec::new(),
         }
     }
 

@@ -1579,9 +1579,9 @@ async fn handle_validate_for_manufacturing(
                         format!("{waived} unconnected item(s), which the project waives: {waiver}"),
                         "Confirm the unrouted connections are intended before ordering. To \
                          record each one as reviewed, list it in KiCad's DRC exclusions with a \
-                         comment (excluded items are not reported by this check yet; \
-                         docs/BACKLOG.md); to check them as errors instead, set the project's \
-                         unconnected-items severity to error in Board Setup",
+                         comment: excluded items do not change the verdict and are listed in \
+                         the DRC summary's excluded_items. To check them as errors instead, set \
+                         the project's unconnected-items severity to error in Board Setup",
                     ),
                     None => (
                         format!(
@@ -1614,6 +1614,23 @@ async fn handle_validate_for_manufacturing(
                 // The note a READY verdict carries when the project waives
                 // unconnected items and the second run found none.
                 "unconnected_items_waiver": report.unconnected_items_waiver,
+                // Findings the project's DRC exclusions waive. An exclusion
+                // is KiCad's per-item record of a reviewed finding, so it
+                // does not change the verdict; each one is listed, with its
+                // comment or null, so READY never rests on a finding the
+                // reader cannot see (decided 2026-11-22 by the author and an
+                // independent second opinion in agreement).
+                "excluded_items": report.excluded.iter().map(|v| json!({
+                    "rule": v.rule,
+                    "severity": v.severity,
+                    "description": v.description,
+                    "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
+                })).collect::<Vec<_>>(),
+                "excluded_unconnected_items": report
+                    .excluded
+                    .iter()
+                    .filter(|v| v.rule == "unconnected_items")
+                    .count(),
             })
         }
         Err(error) => {
@@ -3057,6 +3074,41 @@ mod readiness_evidence_tests {
         };
         assert_eq!(body["verdict"], "NOT READY", "{body}");
         assert!(body["issues"].to_string().contains("not checked"), "{body}");
+    }
+
+    /// Excluded findings do not change the verdict: here the only finding,
+    /// an error, is excluded with no comment, and the verdict stays READY
+    /// with the finding listed (comment null). Blocking would be right if the
+    /// exclusion were not shown; listing it is what makes READY honest.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_excluded_error_is_listed_and_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
+            dir.path(),
+            r#"printf '%s' '{"violations":[{"type":"clearance","severity":"error","description":"waived","excluded":true,"items":[]}],"unconnected_items":[],"schematic_parity":[]}' > "$out""#,
+        );
+        let mut ctx = ctx_without_kicad_cli();
+        ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+        let result =
+            handle_validate_for_manufacturing(&json!({ "board": board.to_str().unwrap() }), &ctx)
+                .await
+                .unwrap();
+        let body: serde_json::Value = match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_ne!(body["verdict"], "NOT READY", "{body}");
+        let excluded = &body["drc"]["excluded_items"];
+        assert_eq!(excluded.as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(excluded[0]["rule"], "clearance");
+        assert!(excluded[0]["comment"].is_null());
     }
 
     /// A board that passes every check this tool performs itself.

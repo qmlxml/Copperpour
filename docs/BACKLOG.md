@@ -46,18 +46,16 @@ Each entry names where it was found, what is wrong, and the condition that close
   tool with a fake kicad-cli. Other ignored checks and excluded items remain in the next entry. The
   author closed this entry on that reduced condition, with exclusions moved to the next entry; the
   closing condition had asked for live tests at "warning" and with exclusions as well.
-- **Other DRC checks set to "ignore", or excluded items, give zeros that look checked** (review 1 of
-  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8): with every parity check set to "ignore", `schematic_parity` reads 0 for a board
-  whose schematic exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to
-  2; items listed in the project's `drc_exclusions` vanish, since `--severity-exclusions` is not
-  passed. Nothing in the response says so. Closing condition: the response lists the checks the
-  project ignores and the count of excluded items, or a recorded decision.
-  Since the waiver step (`docs/development/2026-11-22-00-DRC_waived_unconnected_items.md`),
-  per-item exclusions are the only waiver of unconnected items that gives READY with nothing
-  reported, and the readiness fix text names them as the way to record a reviewed connection.
-  Measured in its review 3: with `--severity-exclusions` kicad-cli 10.0.8 reports excluded items with
-  `"excluded": true` and the user's comment, so the first run alone can report them, split out so
-  that existing counts do not change.
+- **Other DRC checks set to "ignore" give zeros that look checked** (review 1 of
+  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8):
+  with every parity check set to "ignore", `schematic_parity` reads 0 for a board whose schematic
+  exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to 2. Nothing in
+  the response says so. Closing condition: the response lists the checks the project ignores, or a
+  recorded decision.
+- **~~Excluded DRC items vanish from every report.~~ Fixed 2026-11-22**
+  (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
+  findings (`--severity-exclusions`), keeps them out of the open counts, and reports them with the
+  user's comment in `excluded_items`. Measured on kicad-cli 10.0.8.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

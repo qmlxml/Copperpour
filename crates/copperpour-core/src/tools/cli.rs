@@ -251,6 +251,10 @@ pub struct DrcViolation {
     /// violations sharing a rule, a description and a first position differ
     /// nowhere else.
     pub items: Vec<ReportItem>,
+    /// For an excluded item ([`DrcReport::excluded`]), the comment the user
+    /// gave the exclusion in KiCad. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_comment: Option<String>,
 }
 
 /// Everything `kicad-cli pcb drc` reports, not just the part Konnect used to
@@ -296,6 +300,13 @@ pub struct DrcReport {
     /// warnings, since the project waives them; this says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected_items_waiver: Option<String>,
+    /// Findings the project's `drc_exclusions` exclude, from every category,
+    /// with the user's comment. kicad-cli reports them only when asked
+    /// (`--severity-exclusions`), marked `"excluded": true`; they are kept
+    /// out of the other lists, so their counts are what KiCad shows as
+    /// open findings. A waiver is shown, not hidden (2026-11-22).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<DrcViolation>,
 }
 
 impl DrcReport {
@@ -1533,6 +1544,40 @@ wait
         assert!(report.unconnected_items_diagnostic.is_none());
     }
 
+    /// Excluded findings come marked `"excluded": true` with the user's
+    /// comment (kicad-cli 10.0.8 with `--severity-exclusions`); they are kept
+    /// out of every other list, so those counts are the open findings, and
+    /// listed with their comment.
+    #[test]
+    fn excluded_findings_are_split_out_with_their_comment() {
+        let raw = serde_json::json!({
+            "violations": [
+                {"type": "clearance", "severity": "error", "description": "open", "items": []},
+                {"type": "clearance", "severity": "error", "description": "waived",
+                 "excluded": true, "comment": "checked by hand", "items": []}
+            ],
+            "unconnected_items": [
+                {"type": "unconnected_items", "severity": "error",
+                 "description": "Missing connection between items", "items": []},
+                {"type": "unconnected_items", "severity": "error",
+                 "description": "Missing connection between items",
+                 "excluded": true, "comment": "test pad", "items": []}
+            ],
+            "schematic_parity": []
+        });
+        let report = parse_drc_report(&raw).unwrap();
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.unconnected_items.as_ref().map(Vec::len), Some(1));
+        assert_eq!(report.excluded.len(), 2);
+        let comments: Vec<_> = report
+            .excluded
+            .iter()
+            .map(|item| item.exclusion_comment.as_deref().unwrap())
+            .collect();
+        assert_eq!(comments, ["checked by hand", "test pad"]);
+        assert!(drc_args("o", false, "b").contains(&"--severity-exclusions"));
+    }
+
     /// kicad-cli takes its arguments as text. A board path that is not
     /// valid UTF-8 is an error naming the path; it used to panic in
     /// `run_drc`, and other exports passed an empty argument instead.
@@ -1983,12 +2028,22 @@ async fn run_drc_with(
                          see what the project sees"
                     );
                 }
+                // Unconnected items the project also excludes appear only in
+                // the second run, at "error"; they join the report's
+                // excluded list, as in a project that does not ignore them.
+                let excluded: Vec<DrcViolation> = forced
+                    .excluded
+                    .into_iter()
+                    .filter(|item| item.rule == "unconnected_items")
+                    .collect();
                 forced
                     .unconnected_items
+                    .map(|items| (items, excluded))
                     .context("the second run did not report unconnected items")
             });
         match forced {
-            Ok(mut items) => {
+            Ok((mut items, excluded)) => {
+                report.excluded.extend(excluded);
                 for item in &mut items {
                     item.severity = "warning".to_string();
                 }
@@ -2308,6 +2363,13 @@ fn drc_args<'a>(out_path: &'a str, refill_zones: bool, pcb: &'a str) -> Vec<&'a 
         "--format",
         "json",
         "--schematic-parity",
+        // Excluded findings too, marked `"excluded": true` with the user's
+        // comment, so a waiver is reported rather than hidden; errors and
+        // warnings are what kicad-cli reports without these flags (measured
+        // on 10.0.8).
+        "--severity-error",
+        "--severity-warning",
+        "--severity-exclusions",
     ];
     if refill_zones {
         args.push("--refill-zones");
@@ -2430,42 +2492,55 @@ fn enrich_drc_items(report: &mut DrcReport, board_source: &str) {
 /// Split out so it can be tested against a real `kicad-cli` report without
 /// running kicad-cli.
 fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
-    fn category(raw: &serde_json::Value, key: &str) -> Option<Vec<DrcViolation>> {
-        Some(
-            raw.get(key)?
-                .as_array()?
-                .iter()
-                .map(|v| {
-                    let items: Vec<ReportItem> = v["items"]
-                        .as_array()
-                        .map(|items| items.iter().map(parse_report_item).collect())
-                        .unwrap_or_default();
-                    DrcViolation {
-                        severity: v["severity"].as_str().unwrap_or("error").to_string(),
-                        description: v["description"].as_str().unwrap_or("").to_string(),
-                        rule: v["type"].as_str().unwrap_or("").to_string(),
-                        // The position lives on each involved item; a violation
-                        // has no `pos` of its own.
-                        pos: items.iter().find_map(|item| item.pos),
-                        items,
-                    }
-                })
-                .collect(),
-        )
+    fn violation(v: &serde_json::Value) -> DrcViolation {
+        let items: Vec<ReportItem> = v["items"]
+            .as_array()
+            .map(|items| items.iter().map(parse_report_item).collect())
+            .unwrap_or_default();
+        DrcViolation {
+            severity: v["severity"].as_str().unwrap_or("error").to_string(),
+            description: v["description"].as_str().unwrap_or("").to_string(),
+            rule: v["type"].as_str().unwrap_or("").to_string(),
+            // The position lives on each involved item; a violation
+            // has no `pos` of its own.
+            pos: items.iter().find_map(|item| item.pos),
+            items,
+            exclusion_comment: v["excluded"]
+                .as_bool()
+                .unwrap_or(false)
+                .then(|| v["comment"].as_str().unwrap_or("").to_string()),
+        }
     }
+    let mut excluded = Vec::new();
+    let mut category = |key: &str| -> Option<Vec<DrcViolation>> {
+        let mut open = Vec::new();
+        for v in raw.get(key)?.as_array()? {
+            let finding = violation(v);
+            if finding.exclusion_comment.is_some() {
+                excluded.push(finding);
+            } else {
+                open.push(finding);
+            }
+        }
+        Some(open)
+    };
 
+    // A report without this key is not a DRC report. Defaulting it to an
+    // empty list would render as a clean board, which is the failure mode
+    // this whole change exists to remove.
+    let violations = category("violations")
+        .context("DRC report has no 'violations' array; kicad-cli did not produce a report")?;
+    let unconnected_items = category("unconnected_items");
+    let schematic_parity = category("schematic_parity");
     Ok(DrcReport {
-        // A report without this key is not a DRC report. Defaulting it to an
-        // empty list would render as a clean board, which is the failure mode
-        // this whole change exists to remove.
-        violations: category(raw, "violations")
-            .context("DRC report has no 'violations' array; kicad-cli did not produce a report")?,
-        unconnected_items: category(raw, "unconnected_items"),
-        schematic_parity: category(raw, "schematic_parity"),
+        violations,
+        unconnected_items,
+        schematic_parity,
         ownership_diagnostic: None,
         schematic_parity_diagnostic: None,
         unconnected_items_diagnostic: None,
         unconnected_items_waiver: None,
+        excluded,
     })
 }
 
@@ -4031,6 +4106,49 @@ mod drc_parse_tests {
             waived.unconnected_items.as_ref().map(Vec::len),
             Some(expected)
         );
+
+        // Three of the stripped board's items listed in the project's DRC
+        // exclusions, with a comment, in KiCad's form ([key, comment]): they
+        // are reported apart, and the open count drops by three.
+        let stripped = tmp.path().join("ecc83-pp.kicad_pcb");
+        set(&mut project, "error");
+        std::fs::write(stripped.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &stripped, false).await.unwrap();
+        let open = at_error.unconnected_items.clone().unwrap();
+        let keys: Vec<serde_json::Value> = open
+            .iter()
+            .take(3)
+            .map(|item| {
+                let pos = item.pos.unwrap();
+                let ids: Vec<&str> = item
+                    .items
+                    .iter()
+                    .filter_map(|i| i.uuid.as_deref())
+                    .collect();
+                serde_json::json!([
+                    format!(
+                        "unconnected_items|{}|{}|{}|{}",
+                        (pos.x * 1e6).round() as i64,
+                        (pos.y * 1e6).round() as i64,
+                        ids.first().copied().unwrap_or(""),
+                        ids.get(1).copied().unwrap_or("")
+                    ),
+                    "intended"
+                ])
+            })
+            .collect();
+        project["board"]["design_settings"]["drc_exclusions"] = serde_json::json!(keys);
+        std::fs::write(stripped.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let excluded = run_drc(&cli, &stripped, false).await.unwrap();
+        assert_eq!(
+            excluded.unconnected_items.as_ref().map(Vec::len),
+            Some(open.len() - 3)
+        );
+        assert_eq!(excluded.excluded.len(), 3, "{:?}", excluded.excluded);
+        assert!(excluded
+            .excluded
+            .iter()
+            .all(|item| item.exclusion_comment.as_deref() == Some("intended")));
     }
 
     /// Live, against KiCad's own ecc83 demo: with its schematic beside the
@@ -5326,6 +5444,7 @@ mod drc_ownership_tests {
                     "description": "constructed parity item",
                     "uuid": UNKNOWN
                 }))],
+                exclusion_comment: None,
             });
         assert!(!report.schematic_parity.as_ref().unwrap().is_empty());
         enrich_drc_items(&mut report, BOARD);
