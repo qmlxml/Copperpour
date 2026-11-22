@@ -328,7 +328,8 @@ async fn handle_run_drc(
             "zones_refilled": provenance.zones_refilled,
             "zone_refill_source": provenance.zone_refill_source,
             "design_rule_violations": report.violations.len(),
-            // Null, not zero, when this kicad-cli did not report the category:
+            // Null, not zero, when this kicad-cli did not report the category,
+            // or when the project sets the check to "ignore":
             // "none found" and "never asked" are different answers.
             "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
             "schematic_parity": report.schematic_parity.as_ref().map(Vec::len),

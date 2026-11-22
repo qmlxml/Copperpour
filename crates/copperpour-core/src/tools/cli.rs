@@ -1170,7 +1170,8 @@ wait
         r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"error"}}}}"#;
 
     /// kicad-cli 10.0.8 skips a byte-order mark and allows `//` comments
-    /// (measured in review 2), so the same file must read as "ignore" here.
+    /// (measured in review 2) and `/* */` comments (review 3), so the same
+    /// file must read as "ignore" here.
     #[tokio::test]
     async fn a_project_file_is_read_as_kicad_cli_reads_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1234,7 +1235,7 @@ wait
     /// project says "ignore" when kicad-cli starts and "error" when it ends,
     /// as if the user saved Board Setup during the run. kicad-cli applied
     /// "ignore", so the empty list is not a checked zero. Treating it as a
-    /// count would be right only if both reads said the check reports.
+    /// count would be right only if neither read said "ignore".
     #[cfg(unix)]
     #[tokio::test]
     async fn a_severity_changed_during_the_run_is_still_unchecked() {
@@ -1273,8 +1274,8 @@ wait
     /// file says when it is read: the items are findings kicad-cli made.
     /// Discarding them would be wrong in every state; at "ignore" kicad-cli
     /// reports none, so items mean the file changed after kicad-cli read it.
-    /// A project file that cannot be parsed leaves the count too, since
-    /// kicad-cli then used its defaults and ran the check.
+    /// (A project file that cannot be parsed, with an empty list, is
+    /// `an_unreadable_project_file_keeps_an_empty_count`.)
     #[cfg(unix)]
     #[tokio::test]
     async fn reported_unconnected_items_are_kept_whatever_the_file_says() {
@@ -1300,6 +1301,30 @@ wait
         std::fs::write(&project, "{ truncated").unwrap();
         let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
         assert_eq!(report.unconnected_items.map(|items| items.len()), Some(1));
+    }
+
+    /// An empty list with a project file that cannot be parsed stays a count
+    /// of 0: kicad-cli then used its default severities and ran the check
+    /// (measured on kicad-cli 10.0.8 with a truncated file). Reporting it as
+    /// unchecked would be right only if a read said "ignore".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_project_file_keeps_an_empty_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{ truncated").unwrap();
+        let cli = write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+             shift\n    printf '%s' '{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}' > \"$1\"\n  \
+             fi\n  shift\ndone\nexit 0\n",
+            "",
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(0));
+        assert!(report.unconnected_items_diagnostic.is_none());
     }
 
     /// kicad-cli takes its arguments as text. A board path that is not
@@ -1827,12 +1852,12 @@ fn parse_project_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&without_line_comments(text)))
+        .or_else(|_| serde_json::from_str(&without_comments(text)))
         .map_err(|error| error.to_string())
 }
 
 /// `text` with every `//` and `/* */` comment outside a JSON string removed.
-fn without_line_comments(text: &str) -> String {
+fn without_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let (mut in_string, mut escaped) = (false, false);
