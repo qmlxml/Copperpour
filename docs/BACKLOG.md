@@ -37,6 +37,17 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **~~Plain `run_drc` reports zero unconnected items without saying that the project set the check to
   "ignore".~~ Fixed 2026-11-21** (`docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`):
   the shared DRC runner reports the category as unchecked with a diagnostic, for every DRC caller.
+- **Warning-level unconnected items do not block `validate_for_manufacturing`** (review 1 of
+  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8):
+  only error-level DRC findings become issues, so a board with three unrouted connections and the
+  unconnected-items severity at "warning" is READY. Closing condition: unconnected items block
+  readiness at any severity, or a recorded decision that a warning is the user's waiver.
+- **Other DRC checks set to "ignore", or excluded items, give zeros that look checked** (same
+  review, measured): with every parity check set to "ignore", `schematic_parity` reads 0 for a board
+  whose schematic exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to
+  2; items listed in the project's `drc_exclusions` vanish, since `--severity-exclusions` is not
+  passed. Nothing in the response says so. Closing condition: the response lists the checks the
+  project ignores and the count of excluded items, or a recorded decision.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

@@ -1309,30 +1309,7 @@ async fn handle_run_design_review(
         match cli::run_drc(&ctx.config.kicad_cli, &board_path, false).await {
             Ok(report) => {
                 for missing in report.missing_categories() {
-                    // Parity is null for one of two reasons, and the fix is
-                    // different: an older kicad-cli, or no schematic beside
-                    // the board for it to compare against (#516).
-                    let message = match (missing, &report.schematic_parity_diagnostic) {
-                        ("schematic_parity", Some(reason)) => format!(
-                            "schematic parity was not checked: {reason}; this review \
-                             cannot speak to whether the board matches its schematic"
-                        ),
-                        ("unconnected_items", _)
-                            if report.unconnected_items_diagnostic.is_some() =>
-                        {
-                            format!(
-                                "{}; this review cannot speak to whether the board is routed",
-                                report
-                                    .unconnected_items_diagnostic
-                                    .as_deref()
-                                    .unwrap_or_default()
-                            )
-                        }
-                        _ => format!(
-                            "kicad-cli did not report '{missing}', so this review \
-                             cannot speak to that class of problem"
-                        ),
-                    };
+                    let message = missing_drc_category_message(missing, &report);
                     diagnostics.push(json!({
                         "code": "drc_category_not_reported",
                         "source": board_path.display().to_string(),
@@ -3269,5 +3246,61 @@ mod net_resolution_tests {
                 (3, vec!["4".into(), "5".into(), "9".into()]),
             ]
         );
+    }
+}
+
+/// The review's message for a DRC category `missing` from `report`. Parity
+/// is null for one of two reasons, and the fix is different: an older
+/// kicad-cli, or no schematic beside the board for it to compare against
+/// (#516). Unconnected items are null also when the project set that check
+/// to "ignore".
+fn missing_drc_category_message(missing: &str, report: &cli::DrcReport) -> String {
+    match (
+        missing,
+        &report.schematic_parity_diagnostic,
+        &report.unconnected_items_diagnostic,
+    ) {
+        ("schematic_parity", Some(reason), _) => format!(
+            "schematic parity was not checked: {reason}; this review cannot speak to whether \
+             the board matches its schematic"
+        ),
+        ("unconnected_items", _, Some(reason)) => {
+            format!("{reason}; this review cannot speak to whether the board is routed")
+        }
+        _ => format!(
+            "kicad-cli did not report '{missing}', so this review cannot speak to that class of \
+             problem"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod missing_drc_category_tests {
+    use super::*;
+
+    fn report(unconnected: Option<&str>) -> cli::DrcReport {
+        cli::DrcReport {
+            violations: Vec::new(),
+            unconnected_items: None,
+            schematic_parity: Some(Vec::new()),
+            ownership_diagnostic: None,
+            schematic_parity_diagnostic: None,
+            unconnected_items_diagnostic: unconnected.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_ignored_unconnected_check_is_named_in_the_review() {
+        let message = missing_drc_category_message(
+            "unconnected_items",
+            &report(Some(
+                "p.kicad_pro sets the unconnected-items check to \"ignore\"",
+            )),
+        );
+        assert!(message.contains("ignore"), "{message}");
+        assert!(message.contains("routed"), "{message}");
+        // Without a diagnostic, the category was not reported by kicad-cli.
+        let message = missing_drc_category_message("unconnected_items", &report(None));
+        assert!(message.contains("did not report"), "{message}");
     }
 }

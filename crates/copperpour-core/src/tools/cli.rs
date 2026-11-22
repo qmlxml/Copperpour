@@ -1587,7 +1587,11 @@ async fn run_drc_with(
     // board (step 2b review 3; the SES import had this, plain DRC did not).
     let project_file = pcb.with_extension("kicad_pro");
     if let Ok(project) = tokio::fs::read(&project_file).await {
-        if ignores_unconnected_items(&project) && report.unconnected_items.is_some() {
+        // Only an empty list: at "ignore" kicad-cli reports none, so a list
+        // with items means the file changed after kicad-cli read it.
+        if ignores_unconnected_items(&project)
+            && report.unconnected_items.as_ref().is_some_and(Vec::is_empty)
+        {
             report.unconnected_items = None;
             report.unconnected_items_diagnostic = Some(format!(
                 "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \

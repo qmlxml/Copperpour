@@ -32,3 +32,40 @@ Tests:
 - The existing `an_ignored_connectivity_check_is_not_evidence_of_routing` (`pcb_routing.rs`) now
   passes through the shared runner.
 - Control: with the new check switched off, both tests failed.
+
+## Review 1 (implementation) and fix pass 1
+
+The reviewer measured on kicad-cli 10.0.8, on copies of the ecc83 demo, through the real server.
+- **Where kicad-cli reads the severity.** Only from `<board stem>.kicad_pro`. A fully unrouted copy
+  reported 14 unconnected items at "error" and at "warning", and 0 at "ignore".
+- **Unknown values.** Values other than the exact "ignore" count as error, which the case-sensitive
+  comparison matches.
+- **Every caller reads the file kicad-cli reads.** On a partly routed board at "ignore":
+  - `run_drc` and `get_drc_violations` gave `null` with the diagnostic;
+  - `validate_for_manufacturing` gave NOT READY;
+  - the design review gave INCOMPLETE.
+- **Every consumer of `unconnected_items` handles `None`.**
+
+Findings and fixes:
+1. **The new advice led to READY on an unrouted board (medium, measured).** The readiness check
+   said to set the severity "back to warning or error". But it turns only error-level DRC
+   findings into issues, so at "warning" a board with three unrouted connections was READY.
+   - Fixed: the advice says "error" only, and the reason is written where the advice is built.
+   - That warning-level unconnected items do not block readiness predates this change; it is
+     recorded in `docs/BACKLOG.md`.
+   - Test: `an_ignored_unconnected_check_blocks_readiness_and_names_the_fix`, through the tool with
+     a fake kicad-cli. It failed with the old advice put back.
+2. **Other checks set to "ignore", and excluded items, give zeros that look checked (low,
+   measured).** With every parity check ignored, `schematic_parity` read 0 instead of 6. Out of
+   this item's scope; recorded in `docs/BACKLOG.md`.
+3. **The excluded-items case** is covered by the same backlog entry.
+4. **The list was discarded whenever the project said "ignore", even with items in it.** That can
+   happen only if the file changed after kicad-cli read it. Fixed: only an empty list is treated as
+   unchecked.
+5. **Documentation and tests.**
+   - The `get_drc_violations`, `validate_for_manufacturing` and `run_design_review` rows of
+     `tool-directory.md` now say what they report.
+   - The migration note covers the `output` report file, and gives the corrected advice.
+   - The design review's and the readiness check's messages for a category that was not checked
+     are now one function each (`missing_drc_category_message`, `missing_drc_category_issue`). The
+     design review's is tested directly (`an_ignored_unconnected_check_is_named_in_the_review`).

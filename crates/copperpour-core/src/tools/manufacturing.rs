@@ -567,6 +567,36 @@ fn midpoint_failure(error: copperpour_ipc::IpcFailure) -> CallToolResult {
     }
 }
 
+/// The readiness issue and fix for a DRC category `missing` from `report`.
+/// Two different fixes hide behind a null parity count: an older kicad-cli,
+/// or no schematic beside the board (#516). Unconnected items are null also
+/// when the project set that check to "ignore"; the fix names "error" only,
+/// since this check turns only error-level findings into issues, and at
+/// "warning" unconnected items would not block the verdict.
+fn missing_drc_category_issue(missing: &str, report: &cli::DrcReport) -> (String, &'static str) {
+    match (
+        missing,
+        &report.schematic_parity_diagnostic,
+        &report.unconnected_items_diagnostic,
+    ) {
+        ("unconnected_items", _, Some(reason)) => (
+            format!("DRC unconnected items were not checked: {reason}"),
+            "Readiness cannot be established without it; set the project's unconnected-items \
+             severity to error in Board Setup, then re-run",
+        ),
+        ("schematic_parity", Some(reason), _) => (
+            format!("DRC schematic parity was not checked: {reason}"),
+            "Readiness cannot be established without it; save the project's schematic beside \
+             the board (same file stem) so kicad-cli can compare them, then re-run. A board \
+             designed without a schematic cannot be shown READY by this audit",
+        ),
+        _ => (
+            format!("kicad-cli did not report DRC '{missing}'"),
+            "Readiness cannot be established without it; check the kicad-cli version",
+        ),
+    }
+}
+
 /// How kicad-cli runs on the board the package exports: on the JLCPCB
 /// snapshot, a private copy, or on the user's board. Either way it is killed
 /// past its limit; on the user's board the timeout error also says what the
@@ -1529,34 +1559,7 @@ async fn handle_validate_for_manufacturing(
                 }));
             }
             for missing in report.missing_categories() {
-                // Two different fixes hide behind a null parity count: an
-                // older kicad-cli, or no schematic beside the board (#516).
-                let (issue, fix) = match (missing, &report.schematic_parity_diagnostic) {
-                    ("unconnected_items", _) if report.unconnected_items_diagnostic.is_some() => (
-                        format!(
-                            "DRC unconnected items were not checked: {}",
-                            report
-                                .unconnected_items_diagnostic
-                                .as_deref()
-                                .unwrap_or_default()
-                        ),
-                        "Readiness cannot be established without it; set the project's \
-                         unconnected-items severity back to warning or error in Board Setup, \
-                         then re-run",
-                    ),
-                    ("schematic_parity", Some(reason)) => (
-                        format!("DRC schematic parity was not checked: {reason}"),
-                        "Readiness cannot be established without it; save the project's \
-                         schematic beside the board (same file stem) so kicad-cli can \
-                         compare them, then re-run. A board designed without a schematic \
-                         cannot be shown READY by this audit",
-                    ),
-                    _ => (
-                        format!("kicad-cli did not report DRC '{missing}'"),
-                        "Readiness cannot be established without it; check the \
-                         kicad-cli version",
-                    ),
-                };
+                let (issue, fix) = missing_drc_category_issue(missing, report);
                 issues.push(json!({
                     "severity": "error",
                     "issue": issue,
@@ -2919,6 +2922,66 @@ mod readiness_evidence_tests {
             }
             other => panic!("expected text content, got {other:?}"),
         }
+    }
+
+    /// A project that sets the unconnected-items check to "ignore" is not
+    /// READY: kicad-cli reports none whatever the routing. The fix says
+    /// "error", because a warning-level count does not block this verdict.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ignored_unconnected_check_blocks_readiness_and_names_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        let report = dir.path().join("report.json");
+        std::fs::write(
+            &report,
+            r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#,
+        )
+        .unwrap();
+        let cli = crate::tools::cli::test_support::write_script(
+            dir.path(),
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
+                 shift\n    cp \"{}\" \"$1\"\n  fi\n  shift\ndone\nexit 0\n",
+                report.display()
+            ),
+            "",
+        );
+        let mut ctx = ctx_without_kicad_cli();
+        ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+        let result =
+            handle_validate_for_manufacturing(&json!({ "board": board.to_str().unwrap() }), &ctx)
+                .await
+                .unwrap();
+        let body: serde_json::Value = match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_ne!(body["verdict"], "READY", "{body}");
+        let issue = body["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|issue| {
+                issue["issue"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unconnected items were not checked")
+            })
+            .unwrap_or_else(|| panic!("{body}"));
+        let fix = issue["fix"].as_str().unwrap();
+        assert!(fix.contains("to error"), "{fix}");
+        assert!(!fix.contains("warning"), "{fix}");
     }
 
     /// A board that passes every check this tool performs itself.
