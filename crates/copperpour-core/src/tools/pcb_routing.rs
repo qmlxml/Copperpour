@@ -1262,6 +1262,9 @@ fn specctra_drc_evidence(
         "rules_applied": rules_applied,
         "library_diagnostic": rules.library_diagnostic,
         "connectivity_diagnostic": rules.connectivity_diagnostic,
+        // Present when the project waives unconnected items: the count comes
+        // from a second run with the check at "error".
+        "unconnected_items_waiver": report.unconnected_items_waiver,
         "violations": report.violations.len(),
         "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),
         "schematic_parity_violations": report.schematic_parity.as_ref().map(Vec::len),
@@ -3449,13 +3452,13 @@ mod specctra_drc_evidence_tests {
     }
 
     /// A project that ignores unconnected items gets an empty list from
-    /// kicad-cli whatever the routing. Reporting `routing_clean: false` here
-    /// is correct because connectivity was not checked; it would be wrong
-    /// for a project whose severity is not "ignore", which the routing tests
-    /// above cover.
+    /// kicad-cli whatever the routing, so the candidate's count comes from a
+    /// second run with the check at "error", and an unrouted connection
+    /// makes `routing_clean` false. Reporting it clean would be right only if
+    /// that run found none.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_ignored_connectivity_check_is_not_evidence_of_routing() {
+    async fn a_waived_connectivity_check_reports_the_real_count() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -3468,37 +3471,17 @@ mod specctra_drc_evidence_tests {
         .unwrap();
         let candidate = tmp.path().join("amp.routed.kicad_pcb");
         std::fs::write(&candidate, "(kicad_pcb)").unwrap();
-        let report = tmp.path().join("report.json");
-        std::fs::write(
-            &report,
-            r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#,
-        )
-        .unwrap();
-        let script = format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
-             shift\n    cp \"{}\" \"$1\"\n  fi\n  shift\ndone\nexit 0\n",
-            report.display()
-        );
-        let cli = crate::tools::cli::test_support::write_script(
-            tmp.path(),
-            "fake-kicad-cli",
-            &script,
-            "@echo off\r\nexit /b 1\r\n",
-        );
+        let cli = crate::tools::cli::test_support::severity_aware_drc_cli(tmp.path(), "");
         let (drc, rules) = candidate_drc(cli.to_str().unwrap(), &candidate, &source)
             .await
             .unwrap();
-        assert!(drc.unconnected_items.is_none());
+        assert_eq!(drc.unconnected_items.as_ref().map(Vec::len), Some(1));
         let evidence = specctra_drc_evidence(&drc, &rules, None);
         assert_eq!(evidence["routing_clean"], false);
-        assert!(evidence["missing_categories"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("unconnected_items")));
-        assert!(evidence["connectivity_diagnostic"]
+        assert!(evidence["unconnected_items_waiver"]
             .as_str()
-            .unwrap()
-            .contains("ignore"));
+            .is_some_and(|text| text.contains("ignore")));
+        assert!(evidence["connectivity_diagnostic"].is_null());
     }
 
     #[test]
@@ -3840,6 +3823,7 @@ mod specctra_drc_evidence_tests {
             ownership_diagnostic: None,
             schematic_parity_diagnostic: None,
             unconnected_items_diagnostic: None,
+            unconnected_items_waiver: None,
         }
     }
 

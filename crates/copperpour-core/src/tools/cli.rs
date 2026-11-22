@@ -289,6 +289,12 @@ pub struct DrcReport {
     /// routed. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconnected_items_diagnostic: Option<String>,
+    /// Set when the project sets the unconnected-items check to "ignore" and
+    /// `unconnected_items` therefore comes from a second DRC run on a private
+    /// copy with that check at "error". The items are then reported as
+    /// warnings, since the project waives them; this says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconnected_items_waiver: Option<String>,
 }
 
 impl DrcReport {
@@ -1000,6 +1006,29 @@ pub(crate) mod test_support {
         }
     }
 
+    /// A fake `kicad-cli pcb drc` that behaves as the real one does with a
+    /// board that has one unrouted connection: it reports that item unless
+    /// the `<stem>.kicad_pro` beside the board it is given sets the
+    /// unconnected-items check to "ignore", and then reports none. Before it
+    /// exits it runs `after` (shell), for a test to change files.
+    pub(crate) fn severity_aware_drc_cli(dir: &Path, after: &str) -> PathBuf {
+        write_script(
+            dir,
+            "fake-kicad-cli",
+            &format!(
+                "#!/bin/sh\nout=''\nboard=''\nwhile [ \"$#\" -gt 0 ]; do\n  \
+                 if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; else board=\"$1\"; fi\n  \
+                 shift\ndone\n\
+                 if grep -q 'unconnected_items\":\"ignore' \"${{board%.kicad_pcb}}.kicad_pro\" 2>/dev/null; \
+                 then items=''; else \
+                 items='{{\"type\":\"unconnected_items\",\"severity\":\"error\",\"description\":\"Missing connection between items\",\"items\":[]}}'; fi\n\
+                 printf '{{\"violations\":[],\"unconnected_items\":[%s],\"schematic_parity\":[]}}' \"$items\" > \"$out\"\n\
+                 {after}\nexit 0\n"
+            ),
+            "",
+        )
+    }
+
     /// A fake kicad-cli that records its process id in `pid_file` and sleeps.
     #[cfg(target_os = "linux")]
     fn sleeping_cli(dir: &Path, pid_file: &Path) -> String {
@@ -1234,11 +1263,13 @@ wait
     /// The severity is read before and after kicad-cli runs: here the
     /// project says "ignore" when kicad-cli starts and "error" when it ends,
     /// as if the user saved Board Setup during the run. kicad-cli applied
-    /// "ignore", so the empty list is not a checked zero. Treating it as a
-    /// count would be right only if neither read said "ignore".
+    /// "ignore" and reported none, so the count comes from the second run
+    /// with the check at "error", shown as waived. A count straight from the
+    /// first run would be right only if neither read said "ignore" (the
+    /// control).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_severity_changed_during_the_run_is_still_unchecked() {
+    async fn a_severity_changed_during_the_run_still_gets_the_real_count() {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("b.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)").unwrap();
@@ -1246,17 +1277,40 @@ wait
         std::fs::write(&project, IGNORE).unwrap();
         let error_file = dir.path().join("error.json");
         std::fs::write(&error_file, ERROR).unwrap();
-        // Arguments: pcb drc --output <out> --format json ... <board>.
+        let cli = severity_aware_drc_cli(
+            dir.path(),
+            &format!("cp \"{}\" \"{}\"", error_file.display(), project.display()),
+        );
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        let items = report.unconnected_items.as_ref().expect("a count");
+        assert_eq!(items.len(), 1, "{report:?}");
+        assert_eq!(items[0].severity, "warning");
+        assert!(report.unconnected_items_waiver.is_some(), "{report:?}");
+        assert!(report.unconnected_items_diagnostic.is_none());
+        // Control: "error" before and after gives the first run's count.
+        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
+        let items = report.unconnected_items.as_ref().expect("a count");
+        assert_eq!(items[0].severity, "error");
+        assert!(report.unconnected_items_waiver.is_none());
+    }
+
+    /// When the project ignores the check and the second run fails, the
+    /// category stays unchecked, never a zero: here the fake kicad-cli fails
+    /// on the private copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_second_run_leaves_the_category_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), IGNORE).unwrap();
         let cli = write_script(
             dir.path(),
             "fake-kicad-cli",
-            &format!(
-                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
-                 shift\n    printf '%s' '{{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}}' > \"$1\"\n  \
-                 fi\n  shift\ndone\ncp \"{}\" \"{}\"\nexit 0\n",
-                error_file.display(),
-                project.display()
-            ),
+            "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */copperpour-drc-*) exit 1;; esac\n\
+             while [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    shift\n    \
+             printf '%s' '{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}' > \"$1\"\n  \
+             fi\n  shift\ndone\nexit 0\n",
             "",
         );
         let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
@@ -1264,10 +1318,7 @@ wait
         assert!(report
             .unconnected_items_diagnostic
             .as_deref()
-            .is_some_and(|text| text.contains("ignore")));
-        // Control: "error" before and after gives the count.
-        let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
-        assert_eq!(report.unconnected_items.map(|items| items.len()), Some(0));
+            .is_some_and(|text| text.contains("second run")));
     }
 
     /// A list kicad-cli reported with items is kept whatever the project
@@ -1732,23 +1783,9 @@ async fn run_drc_with(
     refill_zones: bool,
     on_private_copy: bool,
 ) -> Result<DrcReport> {
-    let out_path = pcb.with_extension("drc.json");
-    // The board first, so an error names the path the caller gave.
-    let pcb_arg = cli_arg(pcb)?;
-    let args = drc_args(cli_arg(&out_path)?, refill_zones, pcb_arg);
     let project_file = pcb.with_extension("kicad_pro");
     let before = unconnected_severity(&project_file).await;
-    let output = run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
-
-    let json_str = tokio::fs::read_to_string(&out_path)
-        .await
-        .context("DRC output file not found")?;
-    let raw: serde_json::Value = serde_json::from_str(&json_str)?;
-    let _ = tokio::fs::remove_file(&out_path).await;
-
-    let mut report = parse_drc_report(&raw)?;
-    // KiCad's reporter may write the not-run message to either stream.
-    let kicad_output = format!("{}\n{}", output.stderr, output.stdout);
+    let (mut report, kicad_output) = run_drc_once(cli, pcb, refill_zones, on_private_copy).await?;
     apply_parity_evidence(&mut report, &kicad_output, pcb);
     // An empty list from a check the project switched off is not a routed
     // board (step 2b review 3; the SES import had this, plain DRC did not).
@@ -1759,18 +1796,37 @@ async fn run_drc_with(
     // truncated file and with one it could not open). Only an empty list is
     // affected: at "ignore" kicad-cli reports none.
     let after = unconnected_severity(&project_file).await;
-    if report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
-        let reason = match (&before, &after) {
-            (UnconnectedSeverity::Ignore, _) | (_, UnconnectedSeverity::Ignore) => Some(format!(
-                "{} sets the unconnected-items check to \"ignore\", so kicad-cli reports none \
-                 whether or not the board is routed; connectivity was not checked",
-                project_file.display()
-            )),
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            report.unconnected_items = None;
-            report.unconnected_items_diagnostic = Some(reason);
+    let ignored = before == UnconnectedSeverity::Ignore || after == UnconnectedSeverity::Ignore;
+    if ignored && report.unconnected_items.as_ref().is_some_and(Vec::is_empty) {
+        let ignore_text = format!(
+            "{} sets the unconnected-items check to \"ignore\"",
+            project_file.display()
+        );
+        // The count kicad-cli computes with the check at "error", from a
+        // private copy that differs from the project in that one value.
+        // Connectivity comes from the board file alone, so the copy's count
+        // is the project's (decided with the second opinion; see
+        // docs/development/2026-11-22-00-DRC_waived_unconnected_items.md).
+        match forced_unconnected_items(cli, pcb, &project_file, refill_zones).await {
+            Ok(mut items) => {
+                for item in &mut items {
+                    item.severity = "warning".to_string();
+                }
+                report.unconnected_items = Some(items);
+                report.unconnected_items_waiver = Some(format!(
+                    "{ignore_text}; these items come from a second DRC run on a private copy \
+                     with the check at \"error\", and are reported as warnings the project \
+                     waives"
+                ));
+            }
+            Err(error) => {
+                report.unconnected_items = None;
+                report.unconnected_items_diagnostic = Some(format!(
+                    "{ignore_text}, so kicad-cli reports none whether or not the board is \
+                     routed; a second run with the check at \"error\" failed ({error:#}), so \
+                     connectivity was not checked"
+                ));
+            }
         }
     }
 
@@ -1793,6 +1849,70 @@ async fn run_drc_with(
     }
 
     Ok(report)
+}
+
+/// Run kicad-cli DRC on `pcb` and parse its report; also returns kicad-cli's
+/// output, for the parity evidence.
+async fn run_drc_once(
+    cli: &str,
+    pcb: &Path,
+    refill_zones: bool,
+    on_private_copy: bool,
+) -> Result<(DrcReport, String)> {
+    let out_path = pcb.with_extension("drc.json");
+    // The board first, so an error names the path the caller gave.
+    let pcb_arg = cli_arg(pcb)?;
+    let args = drc_args(cli_arg(&out_path)?, refill_zones, pcb_arg);
+    let output = run_cli_owned(cli, &args, LONG_TIMEOUT, on_private_copy).await?;
+    let json_str = tokio::fs::read_to_string(&out_path)
+        .await
+        .context("DRC output file not found")?;
+    let raw: serde_json::Value = serde_json::from_str(&json_str)?;
+    let _ = tokio::fs::remove_file(&out_path).await;
+    let report = parse_drc_report(&raw)?;
+    // KiCad's reporter may write the not-run message to either stream.
+    Ok((report, format!("{}\n{}", output.stderr, output.stdout)))
+}
+
+/// The unconnected items of `pcb` with the check at "error": DRC on a private
+/// copy of the board beside a copy of `project_file` with only that severity
+/// changed. kicad-cli is killed past its limit; nothing is written beside
+/// the user's board.
+async fn forced_unconnected_items(
+    cli: &str,
+    pcb: &Path,
+    project_file: &Path,
+    refill_zones: bool,
+) -> Result<Vec<DrcViolation>> {
+    let metadata = tokio::fs::metadata(project_file).await?;
+    if !metadata.is_file() || metadata.len() > MAX_PROJECT_FILE_BYTES {
+        anyhow::bail!(
+            "the project file is not a regular file of at most {MAX_PROJECT_FILE_BYTES} bytes"
+        );
+    }
+    let mut project =
+        parse_project_json(&tokio::fs::read(project_file).await?).map_err(anyhow::Error::msg)?;
+    let severities = &mut project["board"]["design_settings"]["rule_severities"];
+    if !severities.is_object() {
+        anyhow::bail!("the project file has no board.design_settings.rule_severities object");
+    }
+    severities["unconnected_items"] = serde_json::json!("error");
+    let dir = tempfile::Builder::new()
+        .prefix("copperpour-drc-")
+        .tempdir()?;
+    let copy = dir
+        .path()
+        .join(pcb.file_name().context("board has no file name")?);
+    tokio::fs::copy(pcb, &copy).await?;
+    tokio::fs::write(
+        copy.with_extension("kicad_pro"),
+        serde_json::to_vec(&project)?,
+    )
+    .await?;
+    let (report, _) = run_drc_once(cli, &copy, refill_zones, true).await?;
+    report
+        .unconnected_items
+        .context("the second run did not report unconnected items")
 }
 
 /// What a project file says about the unconnected-items check.
@@ -2070,6 +2190,7 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
         ownership_diagnostic: None,
         schematic_parity_diagnostic: None,
         unconnected_items_diagnostic: None,
+        unconnected_items_waiver: None,
     })
 }
 
@@ -3536,6 +3657,85 @@ mod drc_parse_tests {
     ///     KICAD_CLI=C:/KiCad/10.0/bin/kicad-cli.exe \
     ///     KICAD_DEMOS=C:/KiCad/10.0/share/kicad/demos \
     ///     cargo test -p copperpour-core --lib drc_parse_tests::live -- --ignored --nocapture
+    /// The ecc83 demo with every track removed, so kicad-cli reports its
+    /// unconnected items at "error". With the project set to "ignore", the
+    /// runner reports the same count from its second run, as waived
+    /// warnings, and the project folder gains no file from that run.
+    ///
+    ///     KICAD_DEMOS=... cargo test -p copperpour-core --lib drc_parse_tests::live -- --ignored
+    #[tokio::test]
+    #[ignore = "needs a real kicad-cli and the bundled KiCad demos"]
+    async fn live_waived_unconnected_items_are_counted() {
+        let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".to_string());
+        let demos = std::env::var("KICAD_DEMOS")
+            .unwrap_or_else(|_| "C:/KiCad/10.0/share/kicad/demos".to_string());
+        let demo = Path::new(&demos).join("ecc83");
+        let tmp = tempfile::tempdir().unwrap();
+        let board = tmp.path().join("ecc83-pp.kicad_pcb");
+        // Every top-level `(segment …)` form removed, by parenthesis depth.
+        let text = std::fs::read_to_string(demo.join("ecc83-pp.kicad_pcb")).unwrap();
+        let mut kept = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("(segment") {
+            kept.push_str(&rest[..at]);
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (index, byte) in rest.bytes().enumerate().skip(at) {
+                match byte {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = index + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &rest[end..];
+        }
+        kept.push_str(rest);
+        std::fs::write(&board, kept).unwrap();
+        let pro = std::fs::read_to_string(demo.join("ecc83-pp.kicad_pro")).unwrap();
+        let mut project: serde_json::Value = serde_json::from_str(&pro).unwrap();
+        let set = |project: &mut serde_json::Value, severity: &str| {
+            project["board"]["design_settings"]["rule_severities"]["unconnected_items"] =
+                serde_json::json!(severity);
+        };
+        set(&mut project, "error");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let at_error = run_drc(&cli, &board, false).await.unwrap();
+        let expected = at_error.unconnected_items.as_ref().unwrap().len();
+        assert!(expected > 0, "the stripped board has unrouted connections");
+
+        set(&mut project, "ignore");
+        std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+        let before: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let waived = run_drc(&cli, &board, false).await.unwrap();
+        let items = waived
+            .unconnected_items
+            .as_ref()
+            .expect("a count from the second run");
+        assert_eq!(items.len(), expected);
+        assert!(items.iter().all(|item| item.severity == "warning"));
+        assert!(waived.unconnected_items_waiver.is_some());
+        let after: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "the second run wrote beside the board"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs a real kicad-cli and the bundled KiCad demos"]
     async fn live_parity_is_checked_when_the_schematic_is_beside_the_board() {

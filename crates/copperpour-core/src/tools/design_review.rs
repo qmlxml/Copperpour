@@ -3286,6 +3286,7 @@ mod missing_drc_category_tests {
             ownership_diagnostic: None,
             schematic_parity_diagnostic: None,
             unconnected_items_diagnostic: unconnected.map(str::to_string),
+            unconnected_items_waiver: None,
         }
     }
 

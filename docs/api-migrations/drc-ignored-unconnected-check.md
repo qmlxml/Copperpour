@@ -1,10 +1,19 @@
-### DRC reports an ignored unconnected-items check as unchecked (minor release)
+### DRC counts unconnected items the project waives, and readiness shows them (minor release)
 
 When the board's project sets the unconnected-items check to "ignore", kicad-cli reports an empty
-list of unconnected items whether or not the board is routed. `run_drc` and `get_drc_violations`
-now report `unconnected_items: null` instead of `0`, add `unconnected_items_diagnostic` naming the
-project file, and list `unconnected_items` in `categories_not_reported`. The report file written to
-`output` holds the same: `"unconnected_items": null` and the new key. The design review and the
-manufacturing readiness check report the same as a category that was not checked, and the
-readiness check names the fix: set the severity to error. `apply_specctra_ses`
-already did this for its candidate board.
+list of unconnected items whether or not the board is routed. The DRC tools now run a second DRC
+on a private copy of the board with that check at "error", and report what it finds:
+- `run_drc` and `get_drc_violations` report those items as warnings, and add
+  `unconnected_items_waiver`, saying the project waives them and where the count comes from. The
+  report file written to `output` holds the same.
+- If the second run fails, `unconnected_items` is `null` (not `0`), `unconnected_items_diagnostic`
+  says why, and `categories_not_reported` lists `unconnected_items`.
+- `validate_for_manufacturing` gives NEEDS REVIEW, with an issue counting the waived items, when
+  there are any. Unconnected items at "warning" severity give the same. This is the first issue
+  that produces NEEDS REVIEW; before, both cases gave READY with no issue. If the count could not
+  be made, the verdict is NOT READY, as for any category that was not checked.
+- The design review lists waived items among its DRC findings.
+- `apply_specctra_ses` uses the second run for its candidate board too, and its evidence carries
+  `unconnected_items_waiver`.
+
+Items listed in the project's `drc_exclusions` are still not reported.

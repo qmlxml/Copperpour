@@ -574,10 +574,12 @@ mod tests {
     }
 
     /// A project that sets the unconnected-items check to "ignore" gets an
-    /// empty list from kicad-cli whatever the routing, so both DRC tools
-    /// report the count as unchecked (null) and say why, rather than zero.
-    /// Reporting a count would be right for any other severity, which the
-    /// control below checks.
+    /// empty list from kicad-cli whatever the routing. The runner then counts
+    /// them in a second run on a private copy; this fake kicad-cli cannot
+    /// answer that run (it only serves a report beside the given board), so
+    /// both DRC tools report the count as unchecked (null) and say why,
+    /// rather than zero. Reporting a count would be right for any other
+    /// severity, which the control below checks.
     #[tokio::test]
     async fn an_ignored_unconnected_check_is_reported_as_unchecked() {
         for tool in ["run_drc", "get_drc_violations"] {

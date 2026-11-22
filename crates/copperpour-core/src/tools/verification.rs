@@ -342,6 +342,9 @@ async fn handle_run_drc(
             // project set that check to "ignore": an empty list then is not
             // a routed board.
             "unconnected_items_diagnostic": report.unconnected_items_diagnostic,
+            // Present when the project waives unconnected items: the count
+            // comes from a second run with the check at "error".
+            "unconnected_items_waiver": report.unconnected_items_waiver,
             "filtered_count": filtered.len(),
             "errors": errors,
             "warnings": warnings,

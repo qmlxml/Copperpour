@@ -1558,6 +1558,40 @@ async fn handle_validate_for_manufacturing(
                             run_drc lists every violation with its location"
                 }));
             }
+            // Unconnected items that are not errors still mean unrouted
+            // connections. Before 2026-11-22 they gave READY with no issue:
+            // at "warning" because only errors become issues, and at
+            // "ignore" because kicad-cli reported none. Now they are shown as
+            // a waiver to review, never hidden and never a permanent block.
+            let waived = report
+                .unconnected_items
+                .iter()
+                .flatten()
+                .filter(|item| item.severity != "error")
+                .count();
+            if waived > 0 {
+                let (issue, fix) = match &report.unconnected_items_waiver {
+                    Some(waiver) => (
+                        format!("{waived} unconnected item(s), which the project waives: {waiver}"),
+                        "Confirm the unrouted connections are intended before ordering; to \
+                         check them as errors, set the project's unconnected-items severity \
+                         to error in Board Setup",
+                    ),
+                    None => (
+                        format!(
+                            "{waived} unconnected item(s) at warning severity, which DRC does \
+                             not count as errors"
+                        ),
+                        "Route them, or confirm the unrouted connections are intended before \
+                         ordering",
+                    ),
+                };
+                issues.push(json!({
+                    "severity": "warning",
+                    "issue": issue,
+                    "fix": fix
+                }));
+            }
             for missing in report.missing_categories() {
                 let (issue, fix) = missing_drc_category_issue(missing, report);
                 issues.push(json!({
@@ -2924,64 +2958,59 @@ mod readiness_evidence_tests {
         }
     }
 
-    /// A project that sets the unconnected-items check to "ignore" is not
-    /// READY: kicad-cli reports none whatever the routing. The fix says
-    /// "error", because a warning-level count does not block this verdict.
+    /// A project that waives unconnected items ("ignore") gives NEEDS
+    /// REVIEW with the real count from the second DRC run, so the waiver is
+    /// shown, not hidden and not a permanent block. The same count at
+    /// "warning" gives NEEDS REVIEW too; at "error" it gives NOT READY.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_ignored_unconnected_check_blocks_readiness_and_names_the_fix() {
-        let dir = tempfile::tempdir().unwrap();
-        let board = dir.path().join("board.kicad_pcb");
-        std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
-        std::fs::write(
-            board.with_extension("kicad_pro"),
-            r#"{"board":{"design_settings":{"rule_severities":{"unconnected_items":"ignore"}}}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
-        let report = dir.path().join("report.json");
-        std::fs::write(
-            &report,
-            r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#,
-        )
-        .unwrap();
-        let cli = crate::tools::cli::test_support::write_script(
-            dir.path(),
-            "fake-kicad-cli",
-            &format!(
-                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    \
-                 shift\n    cp \"{}\" \"$1\"\n  fi\n  shift\ndone\nexit 0\n",
-                report.display()
-            ),
-            "",
-        );
-        let mut ctx = ctx_without_kicad_cli();
-        ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
-        let result =
-            handle_validate_for_manufacturing(&json!({ "board": board.to_str().unwrap() }), &ctx)
-                .await
-                .unwrap();
-        let body: serde_json::Value = match result.content.first() {
-            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
-                serde_json::from_str(text).unwrap()
-            }
-            other => panic!("expected text content, got {other:?}"),
-        };
-        assert_ne!(body["verdict"], "READY", "{body}");
-        let issue = body["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|issue| {
-                issue["issue"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("unconnected items were not checked")
-            })
-            .unwrap_or_else(|| panic!("{body}"));
-        let fix = issue["fix"].as_str().unwrap();
-        assert!(fix.contains("to error"), "{fix}");
-        assert!(!fix.contains("warning"), "{fix}");
+    async fn waived_unconnected_items_give_needs_review_with_the_count() {
+        for (severity, verdict, waived) in [
+            ("ignore", "NEEDS REVIEW", true),
+            ("warning", "NEEDS REVIEW", false),
+            ("error", "NOT READY", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("board.kicad_pcb");
+            std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
+            std::fs::write(
+                board.with_extension("kicad_pro"),
+                format!(
+                    r#"{{"board":{{"design_settings":{{"rule_severities":{{"unconnected_items":"{severity}"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
+            // At "warning" the real kicad-cli reports the item as a warning.
+            let after = if severity == "warning" {
+                r#"sed -i 's/"severity":"error"/"severity":"warning"/' "$out""#
+            } else {
+                ""
+            };
+            let cli = crate::tools::cli::test_support::severity_aware_drc_cli(dir.path(), after);
+            let mut ctx = ctx_without_kicad_cli();
+            ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+            let result = handle_validate_for_manufacturing(
+                &json!({ "board": board.to_str().unwrap() }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            let body: serde_json::Value = match result.content.first() {
+                Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                    serde_json::from_str(text).unwrap()
+                }
+                other => panic!("expected text content, got {other:?}"),
+            };
+            assert_eq!(body["verdict"], verdict, "{severity}: {body}");
+            assert_eq!(body["drc"]["unconnected_items"], 1, "{severity}: {body}");
+            let issues = body["issues"].to_string();
+            assert_eq!(
+                issues.contains("which the project waives"),
+                waived,
+                "{severity}: {issues}"
+            );
+        }
     }
 
     /// A board that passes every check this tool performs itself.

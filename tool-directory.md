@@ -360,7 +360,7 @@ and Windows servers do not.
 | `export_ipc2581` | Export the PCB in IPC-2581 format using kicad-cli — a unified fab/assembly/test data format. |
 | `export_odb` | Export the PCB in ODB++ format using kicad-cli — a unified fabrication data format. |
 | `refill_zones` | Refill every copper pour zone over KiCad IPC. Per-zone selection is not available; requires a running KiCad with the board open. |
-| `get_drc_violations` | Run the Design Rule Check and return a list of violations. Each violation item names what owns it — `owner.kind` `board` or `footprint` (with the reference), plus `item_kind`, `layer`, and `ownership_status` — resolved by exact UUID against the board that was checked. Unconnected items are reported as unchecked (`null`, with `unconnected_items_diagnostic`) when the project sets that check to "ignore". |
+| `get_drc_violations` | Run the Design Rule Check and return a list of violations. Each violation item names what owns it — `owner.kind` `board` or `footprint` (with the reference), plus `item_kind`, `layer`, and `ownership_status` — resolved by exact UUID against the board that was checked. Unconnected items the project sets to "ignore" are counted in a second run and reported as waived warnings (`unconnected_items_waiver`), or as unchecked if that run fails. |
 
 ---
 
@@ -428,7 +428,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 | Tool | Description |
 |------|-------------|
-| `run_drc` | Run KiCad's complete configured DRC ruleset — schematic parity included when the board's project has a root schematic to compare against, reported as unchecked (`null`, with a diagnostic) when KiCad says it could not fetch one or when no `<board stem>.kicad_sch` exists beside the board — and return structured violation results. Unconnected items are reported as unchecked (`null`, with `unconnected_items_diagnostic`) when the project sets that check to "ignore", since kicad-cli then reports none whatever the routing. Each violation item names what owns it — `owner.kind` `board` or `footprint` (with the reference), plus `item_kind`, `layer`, and `ownership_status` — so an `Edge.Cuts` hit on a footprint's own cutout is distinguishable from one on the board outline. |
+| `run_drc` | Run KiCad's complete configured DRC ruleset — schematic parity included when the board's project has a root schematic to compare against, reported as unchecked (`null`, with a diagnostic) when KiCad says it could not fetch one or when no `<board stem>.kicad_sch` exists beside the board — and return structured violation results. When the project sets the unconnected-items check to "ignore", they are counted in a second run on a private copy and reported as waived warnings (`unconnected_items_waiver`); if that run fails, as unchecked (`null`, with `unconnected_items_diagnostic`). Each violation item names what owns it — `owner.kind` `board` or `footprint` (with the reference), plus `item_kind`, `layer`, and `ownership_status` — so an `Edge.Cuts` hit on a footprint's own cutout is distinguishable from one on the board outline. |
 | `check_specctra_candidate` | Run KiCad DRC on an existing `apply_specctra_ses` candidate with the source project's `.kicad_pro`, `.kicad_dru` and `fp-lib-table`, as a temporary copy; modifies neither file. Returns the same `drc` object, with `import_clean` and the introduced/preexisting split `null` unless `created_item_ids` from the apply response is passed. Reports `candidate_sha256`; refuses the source board as a candidate. For a candidate whose DRC did not run during the import. |
 | `set_design_rules` | Set board-level design rules (clearance, trace width, via size, via annular width, hole clearance, copper-to-edge clearance, silkscreen text height and thickness) in the sibling `.kicad_pro` project file. The board file is not modified. |
 | `get_design_rules` | Return the current design rule constraints from the sibling `.kicad_pro` project file. |
@@ -505,7 +505,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | Tool | Description |
 |------|-------------|
 | `export_manufacturing_package` | Generate Gerbers, drill, fab-house BOM, and pick-and-place. JLCPCB assembly requires the exact board open with IPC enabled: native pad-box midpoints and board exports share a stable live snapshot, then versioned CPL corrections apply. Geometry and correction evidence remain separate; Component Placements preview is required. |
-| `validate_for_manufacturing` | Board pre-flight before ordering: checks outline, design rules, footprints, routing evidence, and complete DRC results. A project that sets the DRC unconnected-items check to "ignore" is not READY, since connectivity was then not checked. |
+| `validate_for_manufacturing` | Board pre-flight before ordering: checks outline, design rules, footprints, routing evidence, and complete DRC results. Unconnected items the project waives ("ignore") or reports as warnings give NEEDS REVIEW, with their count. |
 | `estimate_cost` | Estimate total manufacturing cost from board dimensions, layers, and footprint count, with an itemized breakdown. |
 
 ---
