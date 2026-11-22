@@ -59,12 +59,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "refill_zones": { "type": "boolean", "default": false, "description": "Refill before checking: persisted IPC fill with sync_live_board, analysis-only CLI fill otherwise." },
                     "severity": {
                         "type": "string",
-                        "description": "Minimum violation severity to include: 'error', 'warning' (default), 'info'",
+                        "description": "Minimum violation severity to include: 'error', 'warning' (default), 'info'. Applies to open violations; excluded_items lists every severity",
                         "default": "warning"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of violations to return",
+                        "description": "Maximum number of open violations to return, and separately of excluded findings to list in excluded_items",
                         "default": 50
                     }
                 },

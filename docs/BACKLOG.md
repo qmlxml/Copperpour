@@ -63,7 +63,18 @@ Each entry names where it was found, what is wrong, and the condition that close
   empty list that looks checked. `scripts/measure_drc_exclusion_flags.py` checks this by hand after
   an upgrade. Closing condition: the parser reports the exclusions as unchecked when the key lacks
   `"exclusion"`, or a recorded decision. The same report's `ignored_checks` key may close the entry
-  on other ignored checks above (measured present in review 1).
+  on other ignored checks above (measured present in review 1; 7 entries on cm5_minima in review 3).
+- **A DRC exclusion that matches no finding is reported nowhere** (review 3 of
+  `docs/development/2026-11-22-01-DRC_excluded_items.md`, measured on kicad-cli 10.0.8): kicad-cli
+  says nothing about a stale key and leaves the project file as it is. Low: the outcome is safe,
+  since a finding whose item moved comes back open. Exact keys cannot be rebuilt reliably, because
+  the marker position is not the item position for courtyards and clearances, so a count is the
+  measurable form. Closing condition: the response gives the number of `drc_exclusions` entries
+  that matched no finding, or a recorded decision.
+- **Open warning-level design-rule violations give READY with no issue** (review 3 of the same
+  step, measured: 169 on cm5_minima). Only unconnected items at warning severity give NEEDS
+  REVIEW, so the readiness check treats warnings unevenly. Predates this step. Closing condition:
+  a recorded decision on warnings, or an issue for them.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.
 - **~~`run_drc` panics on a non-UTF-8 board path.~~ Fixed 2026-11-21**

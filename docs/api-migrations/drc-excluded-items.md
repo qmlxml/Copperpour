@@ -7,20 +7,25 @@ for them (`--severity-error --severity-warning --severity-exclusions`) and repor
 - `run_drc`, `get_drc_violations`, `validate_for_manufacturing` (in its `drc` summary),
   `run_design_review` (in its DRC summary), `apply_specctra_ses` and `check_specctra_candidate`
   (in their DRC evidence) report them in an `excluded_items` object:
-  - `count`, every excluded finding;
-  - `groups`, the counts by rule, severity and comment, largest first, at most 50, with
-    `groups_truncated`;
+  - `count`, every excluded finding, and `errors`, those at error severity;
+  - `groups`, one per rule and severity, errors first, each with `count`, `commented` (how many
+    have a comment) and `distinct_comments`; never cut;
   - `items`, up to `limit` findings for `run_drc`, 50 for `get_drc_violations` and 20 for the
-    others, errors first, then by rule and position. Each has `rule`, `severity`, `description`,
-    `comment` (`null` when the exclusion has none), `pos` and `items`;
+    others. Within that limit each group has one finding listed before any has two, errors
+    first, then by rule and position. Each has `rule`, `severity`, `description`, `comment`
+    (`null` when the exclusion has none), `pos` and `items`. Comment text appears only here;
   - `shown` and `truncated`;
-  - `full_report`, the `output` path when `run_drc` wrote one.
+  - `full_report`, the `output` path when `run_drc` or `get_drc_violations` wrote one.
 
+  `run_drc`'s `severity` filter applies to open findings; `excluded_items` lists every severity.
   An entry's `pos` is its first item's position, not the position KiCad stores in the exclusion's
   key; match an entry to its exclusion by the items' UUIDs. The existing lists and counts are
   unchanged and still hold only open findings, as KiCad's DRC dialog shows them.
 - `validate_for_manufacturing` also gives `excluded_unconnected_items`, the count of excluded
-  unconnected items. Excluded findings do not change its verdict.
+  unconnected items. Excluded findings do not change its verdict, except an excluded short
+  (`shorting_items`), which gives NEEDS REVIEW with an issue naming the net tie footprint. When
+  there are excluded findings, its `summary` sentence counts them and their errors, and names
+  `run_drc` with a sufficient `limit` when some are not listed.
 - The DRC report file that `run_drc` writes to `output` is the serialised report and holds every
   excluded finding, under `excluded`, each with `exclusion_comment`.
 - When the project sets the unconnected-items check to "ignore", excluded unconnected items come

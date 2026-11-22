@@ -1154,7 +1154,7 @@ async fn handle_get_drc_violations(
         "unconnected_items_waiver": report.unconnected_items_waiver,
         // Findings the project's DRC exclusions waive, with the user's comment:
         // shown so a waiver is not hidden, and not counted above.
-        "excluded_items": report.excluded_summary(50, None),
+        "excluded_items": report.excluded_summary(50, args["output"].as_str()),
         "filtered_count": filtered.len(),
         "severity_filter": severity_filter,
         "violations": filtered.iter().map(|v| json!({

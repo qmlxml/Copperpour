@@ -236,9 +236,6 @@ pub struct ReportPos {
 /// 600 bytes per entry measured in review 2 of the exclusions step).
 pub const EXCLUDED_ITEMS_IN_SUMMARIES: usize = 20;
 
-/// Groups of excluded findings (rule, severity, comment) any response lists.
-pub const EXCLUDED_GROUPS_SHOWN: usize = 50;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrcViolation {
     pub severity: String,
@@ -347,49 +344,75 @@ impl DrcReport {
     /// the client (review 2 measured 600 bytes per entry, and a 492 KB
     /// design review with 489 exclusions). Decided 2026-11-22 by the author
     /// and an independent second opinion in agreement:
-    /// - `count`: every excluded finding;
-    /// - `groups`: counts by rule, severity and comment, largest first, so
-    ///   every reason a finding was waived is shown; at most
-    ///   [`EXCLUDED_GROUPS_SHOWN`], with `groups_truncated`;
-    /// - `items`: up to `limit` findings, errors first, then by rule and
-    ///   position, each with rule, severity, description, comment (`null`
+    /// - `count`, and `errors`, the excluded findings at error severity;
+    /// - `groups`: one per rule and severity, errors first, with its count
+    ///   and the number of distinct comments (`commented` counts those with
+    ///   one). Never cut: KiCad's rule set bounds it to about a hundred.
+    /// - `items`: up to `limit` findings, chosen so that each group has one
+    ///   listed before any group has two, errors first, then by rule and
+    ///   position. Each has rule, severity, description, comment (`null`
     ///   when the exclusion has none), position and items (the items tell two
     ///   excluded unconnected items apart); `shown` and `truncated` say
     ///   whether any were left out;
     /// - `full_report`: where the complete list is, when the caller wrote it.
     pub fn excluded_summary(&self, limit: usize, full_report: Option<&str>) -> serde_json::Value {
-        let mut groups: std::collections::BTreeMap<(&str, &str, Option<&str>), usize> =
-            std::collections::BTreeMap::new();
-        for v in &self.excluded {
-            let comment = v.exclusion_comment.as_deref().filter(|c| !c.is_empty());
-            *groups
-                .entry((v.rule.as_str(), v.severity.as_str(), comment))
-                .or_insert(0) += 1;
-        }
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let groups_truncated = groups.len() > EXCLUDED_GROUPS_SHOWN;
-        let mut ordered: Vec<&DrcViolation> = self.excluded.iter().collect();
+        use std::collections::{BTreeMap, BTreeSet};
+        let is_error = |v: &DrcViolation| v.severity == "error";
         let position = |v: &DrcViolation| v.pos.map_or((f64::MAX, f64::MAX), |p| (p.x, p.y));
+        let mut ordered: Vec<&DrcViolation> = self.excluded.iter().collect();
         ordered.sort_by(|a, b| {
-            (a.severity != "error")
-                .cmp(&(b.severity != "error"))
+            (!is_error(a))
+                .cmp(&!is_error(b))
                 .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| a.severity.cmp(&b.severity))
                 .then_with(|| {
                     position(a)
                         .partial_cmp(&position(b))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         });
-        let items: Vec<serde_json::Value> = ordered
+        // Groups in the same order; each entry: (count, commented, comments).
+        type Group<'a> = (usize, usize, BTreeSet<&'a str>);
+        let mut groups: BTreeMap<(bool, &str, &str), Group> = BTreeMap::new();
+        for v in &ordered {
+            let group = groups
+                .entry((!is_error(v), v.rule.as_str(), v.severity.as_str()))
+                .or_default();
+            group.0 += 1;
+            if let Some(comment) = v.exclusion_comment.as_deref() {
+                group.1 += 1;
+                group.2.insert(comment);
+            }
+        }
+        // Round by round: the n-th finding of every group before the
+        // (n+1)-th of any, so a large group cannot take every place.
+        let mut rank: BTreeMap<(bool, &str, &str), usize> = BTreeMap::new();
+        let mut ranked: Vec<(usize, usize, &DrcViolation)> = ordered
             .iter()
+            .enumerate()
+            .map(|(index, v)| {
+                let r = rank
+                    .entry((!is_error(v), v.rule.as_str(), v.severity.as_str()))
+                    .or_insert(0);
+                *r += 1;
+                (*r, index, *v)
+            })
+            .collect();
+        ranked.sort_by_key(|(r, index, _)| (*r, *index));
+        let mut chosen: Vec<(usize, &DrcViolation)> = ranked
+            .into_iter()
             .take(limit)
-            .map(|v| {
+            .map(|(_, index, v)| (index, v))
+            .collect();
+        chosen.sort_by_key(|(index, _)| *index);
+        let items: Vec<serde_json::Value> = chosen
+            .iter()
+            .map(|(_, v)| {
                 serde_json::json!({
                     "rule": v.rule,
                     "severity": v.severity,
                     "description": v.description,
-                    "comment": v.exclusion_comment.as_deref().filter(|c| !c.is_empty()),
+                    "comment": v.exclusion_comment,
                     "pos": v.pos,
                     "items": v.items,
                 })
@@ -397,17 +420,17 @@ impl DrcReport {
             .collect();
         serde_json::json!({
             "count": self.excluded.len(),
+            "errors": self.excluded.iter().filter(|v| is_error(v)).count(),
             "groups": groups
                 .iter()
-                .take(EXCLUDED_GROUPS_SHOWN)
-                .map(|((rule, severity, comment), count)| serde_json::json!({
+                .map(|((_, rule, severity), (count, commented, comments))| serde_json::json!({
                     "rule": rule,
                     "severity": severity,
-                    "comment": comment,
                     "count": count,
+                    "commented": commented,
+                    "distinct_comments": comments.len(),
                 }))
                 .collect::<Vec<_>>(),
-            "groups_truncated": groups_truncated,
             "shown": items.len(),
             "truncated": items.len() < self.excluded.len(),
             "items": items,
@@ -1568,34 +1591,67 @@ wait
     /// the client, which 489 entries (293 KB) did not in review 2.
     #[test]
     fn the_excluded_listing_is_bounded_and_counts_every_finding() {
-        let finding = |rule: &str, severity: &str, comment: &str| DrcViolation {
+        let finding = |rule: &str, severity: &str, comment: Option<&str>| DrcViolation {
             severity: severity.into(),
             description: String::new(),
             rule: rule.into(),
             pos: None,
             items: Vec::new(),
-            exclusion_comment: Some(comment.into()),
+            exclusion_comment: comment.map(str::to_string),
             excluded_from: Some("violations"),
         };
         let mut report = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
-        for _ in 0..30 {
-            report
-                .excluded
-                .push(finding("silk_overlap", "warning", "bulk"));
+        for n in 0..30 {
+            report.excluded.push(finding(
+                "courtyards_overlap",
+                "error",
+                Some(&format!("item {n}")),
+            ));
         }
-        report.excluded.push(finding("clearance", "error", ""));
+        for _ in 0..30 {
+            report.excluded.push(finding("text_height", "error", None));
+        }
+        report
+            .excluded
+            .push(finding("via_dangling", "warning", Some("testpoint")));
         let summary = report.excluded_summary(5, Some("/tmp/report.json"));
-        assert_eq!(summary["count"], 31);
+        assert_eq!(summary["count"], 61);
+        assert_eq!(summary["errors"], 60);
         assert_eq!(summary["shown"], 5);
         assert_eq!(summary["truncated"], true);
+        // Every group is listed, errors first, and none is cut.
+        let groups: Vec<_> = summary["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| (g["rule"].as_str().unwrap(), g["count"].as_u64().unwrap()))
+            .collect();
         assert_eq!(
-            summary["items"][0]["rule"], "clearance",
-            "errors first: {summary}"
+            groups,
+            [
+                ("courtyards_overlap", 30),
+                ("text_height", 30),
+                ("via_dangling", 1)
+            ]
         );
-        assert!(summary["items"][0]["comment"].is_null());
-        assert_eq!(summary["groups"][0]["count"], 30);
-        assert_eq!(summary["groups"][1]["rule"], "clearance");
-        assert_eq!(summary["groups_truncated"], false);
+        assert_eq!(summary["groups"][0]["distinct_comments"], 30);
+        assert_eq!(summary["groups"][1]["commented"], 0);
+        // Each group gets a listed item before any gets two.
+        let rules: Vec<_> = summary["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["rule"].as_str().unwrap())
+            .collect();
+        assert!(
+            rules.contains(&"text_height") && rules.contains(&"via_dangling"),
+            "{rules:?}"
+        );
+        assert!(summary["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["comment"].is_null()));
         assert_eq!(summary["full_report"], "/tmp/report.json");
     }
 
@@ -2733,10 +2789,12 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
             // has no `pos` of its own.
             pos: items.iter().find_map(|item| item.pos),
             items,
-            exclusion_comment: v["excluded"]
-                .as_bool()
-                .unwrap_or(false)
-                .then(|| v["comment"].as_str().unwrap_or("").to_string()),
+            // kicad-cli writes "" for an exclusion without a comment; that
+            // is stored as no comment, so every output gives null.
+            exclusion_comment: v["comment"]
+                .as_str()
+                .filter(|comment| !comment.is_empty())
+                .map(str::to_string),
             excluded_from: None,
         }
     }
@@ -2747,7 +2805,7 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
         let mut open = Vec::new();
         for v in raw.get(key)?.as_array()? {
             let mut finding = violation(v);
-            if finding.exclusion_comment.is_some() {
+            if v["excluded"].as_bool() == Some(true) {
                 finding.excluded_from = Some(key);
                 excluded.push(finding);
             } else {

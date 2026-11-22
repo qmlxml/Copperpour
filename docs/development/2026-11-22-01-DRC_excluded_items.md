@@ -82,6 +82,11 @@ Why A:
 - The rule that READY must not rest on findings hidden from the reader is met by listing them. The
   listing was the second opinion's addition: a count alone is close to hidden.
 
+(Both reasons were restated in review 3, below: an exclusion is not always a per-item review,
+since KiCad can exclude every finding of a rule at once; and after fix pass 2 capped the listing,
+"listing them" became "counting them and listing up to a limit". The exception for shorts was
+added there too.)
+
 The readiness fix text for waived unconnected items now says that excluded items do not change the
 verdict and are listed. It used to say they were not reported yet.
 
@@ -202,3 +207,72 @@ Findings and fixes:
 8. **An `"excluded"` value that is not a boolean leaves the finding open.** The parser accepts
    only the boolean true, which errs toward counting the finding; the code comment says so. The
    script now tests `is True`, as the parser does.
+
+## Review 3 (intent and liveness) and fix pass 3
+
+The reviewer called the server through MCP, on a copy of cm5_minima prepared to have no open
+errors and 59 excluded findings, 56 of them errors: the project's own 5, plus 54 text-size errors
+excluded one by one with their own comments.
+
+1. **READY rested on excluded errors that appeared nowhere in the response.**
+   - Measured: READY with "0 issues found". 36 excluded errors were in no listed item; 6 were in
+     neither items nor groups, because the groups were cut at 50. No field counted excluded
+     errors.
+   - So the recorded reason for the decision ("each one is listed") stopped being true at fix
+     pass 2, which nobody went back to check.
+   - Decided by the author and an independent second opinion, which agreed: keep the verdict, and
+     make every excluded error announced and reachable. Making the verdict depend on the listing
+     limit was rejected, because a display constant would then flip READY on an unchanged board.
+   - Fixed:
+     - the `summary` sentence counts the excluded findings and their errors, and names `run_drc`
+       with a sufficient `limit` when some are not listed;
+     - `excluded_items` gains `errors`;
+     - the tool description says excluded findings do not change the verdict.
+   - Test: `many_excluded_errors_are_counted_in_the_summary` (25 excluded errors). It failed with
+     the sentence removed.
+   - The reasons are restated:
+     - KiCad can exclude every finding of a rule at once, so an exclusion is not always a review of
+       one item. It still ranks below a project-wide "ignore", because it is keyed to the
+       finding's items, so later findings stay open.
+     - Nothing excluded is hidden: everything is counted, every rule and severity is grouped, and
+       `run_drc` lists all of them.
+2. **Grouping by comment did not keep the groups bounded.**
+   - With one comment per exclusion, as the fix text recommends, there is one group per finding.
+   - Groups were sorted by count, not with errors first, and items were sorted by rule name, so
+     one rule could take every listed place.
+   - Fixed:
+     - groups are one per rule and severity, errors first, with `commented` and
+       `distinct_comments`, and are never cut (KiCad's rule set bounds them);
+     - items are chosen round by round, so within the limit each group has one listed before any
+       has two. The limit is not stretched: past 20 groups, the later groups are counted but not
+       listed.
+   - Comment text now appears only on listed items. This narrows the earlier second opinion's
+     point that a visible comment is part of "not hidden"; `run_drc` shows every comment.
+   - Test: `the_excluded_listing_is_bounded_and_counts_every_finding`, rewritten. It failed with
+     the round-by-round choice removed.
+3. **`get_drc_violations` wrote the complete report but returned `full_report: null`.** Fixed.
+4. **The tool descriptions did not mention exclusions.** `validate_for_manufacturing`'s
+   description is fixed (item 1). `run_drc`'s `limit` and `severity` say how they apply to
+   `excluded_items`.
+5. **A stale exclusion is reported nowhere** (measured). Recorded in `docs/BACKLOG.md`.
+6. **The fix text for waived unconnected items could not be followed while the check is at
+   "ignore"**, since KiCad's DRC dialog then shows no items. Fixed: it says to set the severity to
+   warning or error first, then run DRC and exclude each item.
+7. **The report file wrote `""` for an exclusion without a comment.** Fixed: the parser stores no
+   comment, and marks a finding excluded by kicad-cli's `excluded` flag, not by the comment. The
+   report file still does not carry the category; it can be read from the rule name.
+8. **An excluded short gave READY.**
+   - Decided by the author and an independent second opinion, which agreed: an excluded
+     `shorting_items` finding gives NEEDS REVIEW, with an issue naming the net tie footprint as the
+     way to make an intended short.
+   - The criterion is the kind of finding, not whether an alternative exists. A short builds a
+     different circuit from the schematic, and no fabricator checks net identity. Clearance,
+     drill, courtyard and silkscreen are tolerances the designer may judge per item, and the
+     fabricator checks them again.
+   - Parity findings that change which pins connect may belong with shorts; that is to be decided
+     deliberately, not added here.
+   - Test: `an_excluded_short_needs_review`. It failed with the issue removed.
+   - Rule A: the READY test's comment now names this state and the count.
+
+Found outside the step and recorded in the backlog: open warning-level design-rule violations give
+READY with no issue, while warning-level unconnected items give NEEDS REVIEW.

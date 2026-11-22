@@ -87,7 +87,9 @@ pub fn tools() -> Vec<ToolDef> {
              evidence rather than on an absence of findings. Returns NEEDS REVIEW when \
              unconnected items are present that DRC does not count as errors: at warning \
              severity, or waived by the project's \"ignore\" setting, in which case they \
-             are counted by a second DRC run.",
+             are counted by a second DRC run. Findings excluded in KiCad's DRC dialog do not \
+             change the verdict, except shorts (NEEDS REVIEW); the summary counts them and \
+             their errors, and drc.excluded_items lists them.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1578,10 +1580,11 @@ async fn handle_validate_for_manufacturing(
                     Some(waiver) => (
                         format!("{waived} unconnected item(s), which the project waives: {waiver}"),
                         "Confirm the unrouted connections are intended before ordering. To \
-                         record each one as reviewed, list it in KiCad's DRC exclusions with a \
-                         comment: excluded items do not change the verdict and are listed in \
-                         the DRC summary's excluded_items. To check them as errors instead, set \
-                         the project's unconnected-items severity to error in Board Setup",
+                         record each one as reviewed, set the project's unconnected-items \
+                         severity to warning or error in Board Setup (KiCad's DRC dialog shows \
+                         no items while it is \"ignore\"), run DRC, and exclude each item with \
+                         a comment: excluded items do not change the verdict and are reported \
+                         in the DRC summary's excluded_items",
                     ),
                     None => (
                         format!(
@@ -1596,6 +1599,32 @@ async fn handle_validate_for_manufacturing(
                     "severity": "warning",
                     "issue": issue,
                     "fix": fix
+                }));
+            }
+            // One exception to "excluded findings do not change the
+            // verdict": an excluded short. A short means the board builds a
+            // different circuit from the schematic READY is measured against,
+            // and no fabricator checks net identity, whereas clearances,
+            // drills, courtyards and silkscreen are tolerances the designer
+            // may judge per item and the fabricator checks again. Reviewed,
+            // so NEEDS REVIEW, not NOT READY; KiCad's net tie footprint is the
+            // way to make an intended short (decided 2026-11-22 by the author
+            // and an independent second opinion in agreement).
+            let excluded_shorts = report
+                .excluded
+                .iter()
+                .filter(|v| v.rule == "shorting_items")
+                .count();
+            if excluded_shorts > 0 {
+                issues.push(json!({
+                    "severity": "warning",
+                    "issue": format!(
+                        "{excluded_shorts} short(s) between nets, which the project's DRC \
+                         exclusions waive"
+                    ),
+                    "fix": "Confirm each short is intended. Make an intended short with a net \
+                            tie footprint (its net-tie pad groups), which DRC accepts, and remove \
+                            the exclusion; excluded_items in the DRC summary lists the shorts"
                 }));
             }
             for missing in report.missing_categories() {
@@ -1615,11 +1644,15 @@ async fn handle_validate_for_manufacturing(
                 // unconnected items and the second run found none.
                 "unconnected_items_waiver": report.unconnected_items_waiver,
                 // Findings the project's DRC exclusions waive. An exclusion
-                // is KiCad's per-item record of a reviewed finding, so it
-                // does not change the verdict; each one is listed, with its
-                // comment or null, so READY never rests on a finding the
-                // reader cannot see (decided 2026-11-22 by the author and an
-                // independent second opinion in agreement).
+                // is KiCad's per-finding record of a decision (keyed by the
+                // finding's items, so a later finding stays open, unlike a
+                // project-wide "ignore"), so it does not change the verdict,
+                // except for shorts (above). No excluded finding is hidden:
+                // the summary sentence counts them and their errors, the
+                // groups count every rule and severity, up to 20 are listed,
+                // and run_drc with a larger limit lists all (decided
+                // 2026-11-22 by the author and an independent second opinion
+                // in agreement).
                 "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
                 "excluded_unconnected_items": report
                     .excluded
@@ -1669,12 +1702,40 @@ async fn handle_validate_for_manufacturing(
             "drc": drc_summary,
             "issues": issues,
             "summary": format!(
-                "{}: {} issues found. {} footprints, {} copper layers.",
-                verdict, issues.len(), fp_count, copper_layers
+                "{}: {} issues found. {} footprints, {} copper layers.{}",
+                verdict,
+                issues.len(),
+                fp_count,
+                copper_layers,
+                excluded_sentence(&drc_summary)
             )
         }))
         .unwrap(),
     ))
+}
+
+/// The summary's sentence on findings the project's DRC exclusions waive, so
+/// a READY resting on excluded errors says so where it is read first: empty
+/// when there are none.
+fn excluded_sentence(drc_summary: &serde_json::Value) -> String {
+    let excluded = &drc_summary["excluded_items"];
+    let count = excluded["count"].as_u64().unwrap_or(0);
+    if count == 0 {
+        return String::new();
+    }
+    let errors = excluded["errors"].as_u64().unwrap_or(0);
+    let rest = if excluded["truncated"].as_bool() == Some(true) {
+        format!(
+            " {} are listed; run_drc with limit {count} lists all.",
+            excluded["shown"].as_u64().unwrap_or(0)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        " {count} DRC finding(s), {errors} of them errors, are excluded by the project and do \
+         not change the verdict; see drc.excluded_items.{rest}"
+    )
 }
 
 async fn handle_estimate_cost(
@@ -3073,8 +3134,11 @@ mod readiness_evidence_tests {
 
     /// Excluded findings do not change the verdict: here the only finding,
     /// an error, is excluded with no comment, and the verdict stays READY
-    /// with the finding listed (comment null). Blocking would be right if the
-    /// exclusion were not shown; listing it is what makes READY honest.
+    /// with the finding listed (comment null). Not blocking would be wrong if
+    /// the exclusion were not shown, or if it were a short; the summary count
+    /// covers excluded findings past the listing
+    /// (`many_excluded_errors_are_counted_in_the_summary`), and shorts have
+    /// their own test.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_excluded_error_is_listed_and_does_not_block() {
@@ -3105,6 +3169,68 @@ mod readiness_evidence_tests {
         assert_eq!(body["drc"]["excluded_items"]["count"], 1);
         assert_eq!(excluded[0]["rule"], "clearance");
         assert!(excluded[0]["comment"].is_null());
+    }
+
+    async fn readiness_with_excluded(findings: &str) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
+            dir.path(),
+            &format!(
+                r#"printf '%s' '{{"violations":[{findings}],"unconnected_items":[],"schematic_parity":[]}}' > "$out""#
+            ),
+        );
+        let mut ctx = ctx_without_kicad_cli();
+        ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+        let result =
+            handle_validate_for_manufacturing(&json!({ "board": board.to_str().unwrap() }), &ctx)
+                .await
+                .unwrap();
+        match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text content, got {other:?}"),
+        }
+    }
+
+    /// More excluded errors than the listing holds: READY still, and the
+    /// summary sentence counts them all and names how to list the rest, so
+    /// none is hidden. Not blocking would be wrong if the count were not
+    /// given (the state review 3 measured: "READY: 0 issues found" over 56
+    /// excluded errors).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn many_excluded_errors_are_counted_in_the_summary() {
+        let one = r#"{"type":"text_height","severity":"error","description":"t","excluded":true,"items":[]}"#;
+        let findings = vec![one; 25].join(",");
+        let body = readiness_with_excluded(&findings).await;
+        assert_eq!(body["verdict"], "READY", "{body}");
+        let summary = body["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("25 DRC finding(s), 25 of them errors"),
+            "{summary}"
+        );
+        assert!(summary.contains("run_drc with limit 25"), "{summary}");
+        assert_eq!(body["drc"]["excluded_items"]["shown"], 20);
+    }
+
+    /// An excluded short gives NEEDS REVIEW: the one category where an
+    /// exclusion changes the verdict, because a short builds a different
+    /// circuit and no fabricator checks it. READY would be right only for a
+    /// short made with a net tie, which DRC does not report.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_excluded_short_needs_review() {
+        let body = readiness_with_excluded(
+            r#"{"type":"shorting_items","severity":"error","description":"s","excluded":true,"comment":"ok","items":[]}"#,
+        )
+        .await;
+        assert_eq!(body["verdict"], "NEEDS REVIEW", "{body}");
+        assert!(body["issues"].to_string().contains("net tie"), "{body}");
     }
 
     /// A board that passes every check this tool performs itself.
