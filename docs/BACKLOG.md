@@ -50,9 +50,20 @@ Each entry names where it was found, what is wrong, and the condition that close
 - **~~Other DRC checks set to "ignore" give zeros that look checked.~~ Fixed 2026-11-22**
   (`docs/development/2026-11-22-02-DRC_ignored_checks.md`): every DRC response names the checks
   kicad-cli skipped, from its report's `ignored_checks`, in `ignored_checks`. In the readiness
-  check, an ignored check that finds connections differing from the schematic (`shorting_items`,
-  `net_conflict`, `missing_footprint`, `extra_footprint`, `duplicate_footprints`) gives NEEDS
-  REVIEW; others are shown only. Measured on kicad-cli 10.0.8.
+  check and the design review, an ignored check that finds connections differing from the schematic
+  (`shorting_items`, `tracks_crossing`, `net_conflict`, `missing_footprint`, `extra_footprint`,
+  `duplicate_footprints`, and `clearance`) gives NEEDS REVIEW or NEEDS ATTENTION; others are shown
+  only. The SES evidence is not called clean when a check that reports shorts was skipped.
+  Measured on kicad-cli 10.0.8.
+- **A clearance finding at distance 0 between two nets is a short, but is treated as a tolerance**
+  (review 3 of `docs/development/2026-11-22-02-DRC_ignored_checks.md`, measured): a track over a
+  zone of another net is reported only as `clearance`, "actual 0.0000 mm". An open clearance
+  finding at warning severity, or an excluded one, therefore gives READY. Telling these apart needs
+  KiCad's description text, since the JSON has no distance field. Closing condition: such findings
+  give NEEDS REVIEW, or a recorded decision.
+- **Whether `hole_clearance` can be the only report of a short is not measured** (same review). A
+  hole of one net through copper of another may be reported as `hole_clearance` or as
+  `shorting_items`. Closing condition: measured, and the check added to `SHORT_CHECKS` if it can.
 - **~~Excluded DRC items vanish from every report.~~ Fixed 2026-11-22**
   (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
   findings (`--severity-exclusions`), keeps them out of the open counts, and reports them in

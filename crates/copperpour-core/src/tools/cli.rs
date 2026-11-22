@@ -232,6 +232,184 @@ pub struct ReportPos {
     pub y: f64,
 }
 
+/// DRC checks whose findings mean the board builds a different circuit from
+/// the schematic, which no fabricator checks: copper of two nets joined, or
+/// parts and pins that differ from the schematic. Their findings give NEEDS
+/// REVIEW in the readiness check and the design review wherever they do not
+/// block: open at warning, excluded, or with the check set to "ignore"
+/// (decided 2026-11-22 by the author and an independent second opinion in
+/// agreement). Which check reports a short depends on its shape, measured on
+/// kicad-cli 10.0.8 (`scripts/measure_drc_short_reporting.py`): a track over a
+/// pad of another net gives `shorting_items`, a track joining a track of
+/// another net only `tracks_crossing`. Not here: `footprint_symbol_mismatch`
+/// (a package difference caught at assembly); unconnected items (counted by a
+/// second run).
+pub const CIRCUIT_CHECKS: [&str; 6] = [
+    "shorting_items",
+    "tracks_crossing",
+    "net_conflict",
+    "missing_footprint",
+    "extra_footprint",
+    "duplicate_footprints",
+];
+
+/// Checks that give NEEDS REVIEW only when set to "ignore": a `clearance`
+/// finding can be copper of two nets touching (a track over a zone of
+/// another net is reported only as `clearance`, "actual 0.0000 mm"), which a
+/// fabricator working from Gerbers cannot see, but most clearance findings
+/// are tolerances, so an open or excluded one is not treated as a circuit
+/// finding (telling them apart would need KiCad's description text;
+/// docs/BACKLOG.md). Not here: `copper_edge_clearance` (the board edge is not
+/// a net) and `hole_clearance` (not measured).
+pub const IGNORED_CIRCUIT_CHECKS: [&str; 1] = ["clearance"];
+
+/// The checks through which kicad-cli reports a short (measured, see
+/// [`CIRCUIT_CHECKS`]); with any of them skipped, a short can go unreported,
+/// so the SES evidence does not call a route clean. Ignoring `shorting_items`
+/// and `clearance` together also hides `tracks_crossing` (measured).
+pub const SHORT_CHECKS: [&str; 3] = ["shorting_items", "tracks_crossing", "clearance"];
+
+/// How to leave the NEEDS REVIEW a finding of `rule` gives.
+fn circuit_exit(rule: &str) -> &'static str {
+    match rule {
+        "shorting_items" | "tracks_crossing" | "clearance" => {
+            "separate the copper of the two nets, or make an intended short with a net tie \
+             footprint, which DRC accepts"
+        }
+        "net_conflict" => {
+            "make the symbol's pins and the footprint's pads agree: add the pad, mark the pin \
+             unconnected, or correct the net in the schematic, then update the PCB"
+        }
+        "missing_footprint" => {
+            "place the footprint by updating the PCB from the schematic, or set the symbol to \
+             exclude from board"
+        }
+        "extra_footprint" => {
+            "delete the footprint, add it to the schematic, or set its \"not in schematic\" \
+             attribute"
+        }
+        "duplicate_footprints" => "remove the duplicate footprint, or give it its own reference",
+        _ => "fix it in the PCB editor",
+    }
+}
+
+/// The rules of `rules`, each with its exit, as one fix text.
+fn circuit_fix(rules: &std::collections::BTreeSet<&str>, before: &str) -> String {
+    let exits: Vec<String> = rules
+        .iter()
+        .map(|rule| format!("{rule}: {}", circuit_exit(rule)))
+        .collect();
+    format!("{before}{}", exits.join("; "))
+}
+
+impl DrcReport {
+    /// The issues, as (issue, fix) texts, for findings of [`CIRCUIT_CHECKS`]
+    /// that do not block: open at warning, excluded, the check set to
+    /// "ignore" (also [`IGNORED_CIRCUIT_CHECKS`]), or skipped checks not
+    /// known. Readiness and the design review both report them, as warnings,
+    /// so the two tools agree.
+    pub fn circuit_issues(&self) -> Vec<(String, String)> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut issues = Vec::new();
+        fn counted(findings: Vec<&DrcViolation>) -> (String, BTreeSet<&str>) {
+            let mut by_rule = BTreeMap::<&str, usize>::new();
+            for v in findings {
+                *by_rule.entry(v.rule.as_str()).or_insert(0) += 1;
+            }
+            let text = by_rule
+                .iter()
+                .map(|(rule, n)| format!("{n} {rule}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (text, by_rule.into_keys().collect())
+        }
+        let open: Vec<_> = self
+            .all()
+            .filter(|v| v.severity != "error" && CIRCUIT_CHECKS.contains(&v.rule.as_str()))
+            .collect();
+        if !open.is_empty() {
+            let (text, rules) = counted(open);
+            issues.push((
+                format!(
+                    "DRC finding(s) at warning severity that mean connections differ from the \
+                     schematic: {text}"
+                ),
+                circuit_fix(&rules, "To fix: "),
+            ));
+        }
+        let excluded: Vec<_> = self
+            .excluded
+            .iter()
+            .filter(|v| CIRCUIT_CHECKS.contains(&v.rule.as_str()))
+            .collect();
+        if !excluded.is_empty() {
+            let (text, rules) = counted(excluded);
+            issues.push((
+                format!(
+                    "DRC finding(s) that mean connections differ from the schematic, which the \
+                     project's DRC exclusions waive: {text}"
+                ),
+                circuit_fix(
+                    &rules,
+                    "Confirm each is intended, then fix it and remove the exclusion (\
+                     excluded_items lists them; run_drc lists all): ",
+                ),
+            ));
+        }
+        match &self.ignored_checks {
+            Some(checks) => {
+                let ignored: BTreeSet<&str> = checks
+                    .iter()
+                    .map(|check| check.key.as_str())
+                    .filter(|key| {
+                        CIRCUIT_CHECKS.contains(key) || IGNORED_CIRCUIT_CHECKS.contains(key)
+                    })
+                    .collect();
+                if !ignored.is_empty() {
+                    // The count of findings is not known: the private copy
+                    // used for unconnected items has no schematic.
+                    issues.push((
+                        format!(
+                            "DRC check(s) set to \"ignore\" in the project: {}; their findings, \
+                             if any, are not reported",
+                            ignored.iter().copied().collect::<Vec<_>>().join(", ")
+                        ),
+                        "Set each to warning or error in Board Setup > Design Rules > Violation \
+                         Severity and re-run DRC; these checks find copper of two nets joined, or \
+                         parts and pins that differ from the schematic, which a fabricator does \
+                         not check"
+                            .to_string(),
+                    ));
+                }
+            }
+            // Neither kicad-cli's report nor the project file said which
+            // checks were skipped, so an ignored short check cannot be ruled
+            // out; reported, not read as none.
+            None => issues.push((
+                "It is not known which DRC checks were skipped: kicad-cli's report did not list \
+                 them, and the project file could not be read"
+                    .to_string(),
+                "Check Board Setup > Design Rules > Violation Severity for checks set to ignore, \
+                 and make the project file readable"
+                    .to_string(),
+            )),
+        }
+        issues
+    }
+
+    /// The checks of [`SHORT_CHECKS`] this run skipped, or `None` when the
+    /// skipped checks are not known.
+    pub fn short_checks_skipped(&self) -> Option<Vec<&str>> {
+        self.ignored_checks.as_ref().map(|checks| {
+            checks
+                .iter()
+                .map(|check| check.key.as_str())
+                .filter(|key| SHORT_CHECKS.contains(key))
+                .collect()
+        })
+    }
+}
+
 /// Excluded findings each summary tool lists one by one (about 12 KB at the
 /// 600 bytes per entry measured in review 2 of the exclusions step).
 pub const EXCLUDED_ITEMS_IN_SUMMARIES: usize = 20;
@@ -1796,6 +1974,56 @@ wait
         let report = run_drc(cli.to_str().unwrap(), &board, false).await.unwrap();
         assert_eq!(report.unconnected_items.map(|items| items.len()), Some(0));
         assert!(report.unconnected_items_diagnostic.is_none());
+    }
+
+    /// The circuit issues readiness and the design review share: an ignored
+    /// `tracks_crossing` or `clearance` (each can be the only report of a
+    /// short, measured) is named; an ignored tolerance check is not. Leaving
+    /// `missing_courtyard` out is right because a missing courtyard does not
+    /// change which copper is joined; it would be wrong for a check that
+    /// reports copper of two nets touching.
+    #[test]
+    fn circuit_issues_name_checks_that_can_hide_a_short() {
+        let mut report = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        let ignore = |keys: &[&str]| {
+            Some(
+                keys.iter()
+                    .map(|key| IgnoredCheck {
+                        key: key.to_string(),
+                        description: String::new(),
+                    })
+                    .collect(),
+            )
+        };
+        report.ignored_checks = ignore(&["tracks_crossing", "clearance", "missing_courtyard"]);
+        let issues = report.circuit_issues();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            issues[0].0.contains("clearance, tracks_crossing"),
+            "{issues:?}"
+        );
+        assert!(!issues[0].0.contains("missing_courtyard"));
+        report.ignored_checks = ignore(&["missing_courtyard"]);
+        assert!(report.circuit_issues().is_empty());
+        // An open clearance finding at warning is a tolerance, not named.
+        report.violations.push(DrcViolation {
+            severity: "warning".into(),
+            description: String::new(),
+            rule: "clearance".into(),
+            pos: None,
+            items: Vec::new(),
+            exclusion_comment: None,
+            excluded_from: None,
+        });
+        assert!(report.circuit_issues().is_empty());
+        // A pin without a pad gets its own exit, not the net tie.
+        report.violations[0].rule = "net_conflict".into();
+        let issues = report.circuit_issues();
+        assert!(
+            issues[0].1.contains("pins and the footprint's pads agree"),
+            "{issues:?}"
+        );
+        assert!(!issues[0].1.contains("net tie"), "{issues:?}");
     }
 
     /// kicad-cli's list of skipped checks is kept, so a zero in one of them

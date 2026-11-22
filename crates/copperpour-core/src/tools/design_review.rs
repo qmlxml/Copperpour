@@ -1342,6 +1342,19 @@ async fn handle_run_design_review(
                         "items": violation.items,
                     })
                 }));
+                // The same circuit-check issues the readiness check gives, so
+                // the two tools agree (an excluded or ignored circuit finding
+                // gave LOOKS GOOD here and NEEDS REVIEW there).
+                drc.findings
+                    .extend(report.circuit_issues().into_iter().map(|(issue, fix)| {
+                        json!({
+                            "severity": "warning",
+                            "category": "drc",
+                            "rule": "circuit_checks",
+                            "message": issue,
+                            "fix": fix,
+                        })
+                    }));
                 audits.push(drc);
             }
             Err(error) => diagnostics.push(json!({
@@ -3200,6 +3213,52 @@ mod net_resolution_tests {
         assert_eq!(body["findings"].as_array().unwrap().len(), 0, "{body}");
     }
 
+    /// The review reports the same circuit-check issues as the readiness
+    /// check: here the project ignores `tracks_crossing`, which can be the
+    /// only report of a short, and the review gives NEEDS ATTENTION, not
+    /// LOOKS GOOD. LOOKS GOOD would be right only if every check that can
+    /// report a short ran, as in the second case.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ignored_check_that_can_hide_a_short_needs_attention() {
+        let file = sheet(MULTI_UNIT_POWER_SHEET);
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (version 20260206) (generator \"pcbnew\"))",
+        )
+        .unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        for (ignored, attention) in [("tracks_crossing", true), ("missing_courtyard", false)] {
+            let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
+                dir.path(),
+                &format!(
+                    r#"printf '%s' '{{"violations":[],"unconnected_items":[],"schematic_parity":[],"ignored_checks":[{{"key":"{ignored}","description":"d"}}]}}' > "$out""#
+                ),
+            );
+            let mut ctx = test_ctx();
+            ctx.config.kicad_cli = cli.to_string_lossy().into_owned();
+            let body = audit_json(
+                handle_run_design_review(
+                    &json!({
+                        "schematic": file.path().to_str().unwrap(),
+                        "board": board.to_str().unwrap(),
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap(),
+            );
+            let review = body["design_review"].to_string();
+            assert_eq!(
+                review.contains("circuit_checks"),
+                attention,
+                "{ignored}: {review}"
+            );
+        }
+    }
+
     /// The same sheet through `run_design_review`: a multi-unit part no longer
     /// makes the review incomplete, because its units are now audited.
     #[tokio::test]
@@ -3295,7 +3354,7 @@ mod missing_drc_category_tests {
             unconnected_items_diagnostic: unconnected.map(str::to_string),
             unconnected_items_waiver: None,
             excluded: Vec::new(),
-            ignored_checks: None,
+            ignored_checks: Some(Vec::new()),
         }
     }
 

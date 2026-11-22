@@ -146,7 +146,7 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "apply_specctra_ses",
-            "Apply a fully validated Freerouting SES to the exact live KiCad board as one undo transaction, without saving over the source. Creates a new candidate .kicad_pcb, proves post-commit IPC read-back counts, and reports KiCad DRC findings and missing categories. A clean verdict requires complete evidence; import success alone is not design acceptance. Schematic parity is not checked for the candidate and is reported as missing. For complete evidence, run run_drc on the source board with sync_live_board: true; note that this saves the live board over the source file, which this tool itself avoids. The candidate's DRC runs on a temporary copy beside the source project's .kicad_pro, .kicad_dru and fp-lib-table (with ${KIPRJMOD} expanded), so the project's rules and footprint libraries apply; drc.rules_applied names the files used. drc.routing_clean is true when design-rule violations and unconnected items were both checked and are zero; it does not cover schematic parity, so it is not design acceptance. Findings are split into drc.introduced_violations (naming an item the import created) and drc.preexisting_violations; drc.import_clean is true when none was introduced, connectivity was checked and is zero, and the footprint library table was applied. If the DRC itself cannot run (kicad-cli failure or timeout), the verified import is kept, drc_status is not_run with the reason, and check_specctra_candidate can check the candidate later.",
+            "Apply a fully validated Freerouting SES to the exact live KiCad board as one undo transaction, without saving over the source. Creates a new candidate .kicad_pcb, proves post-commit IPC read-back counts, and reports KiCad DRC findings and missing categories. A clean verdict requires complete evidence; import success alone is not design acceptance. Schematic parity is not checked for the candidate and is reported as missing. For complete evidence, run run_drc on the source board with sync_live_board: true; note that this saves the live board over the source file, which this tool itself avoids. The candidate's DRC runs on a temporary copy beside the source project's .kicad_pro, .kicad_dru and fp-lib-table (with ${KIPRJMOD} expanded), so the project's rules and footprint libraries apply; drc.rules_applied names the files used. drc.routing_clean is true when design-rule violations and unconnected items were both checked and are zero, and no check that reports shorts (shorting_items, tracks_crossing, clearance) was skipped; drc.short_checks_skipped names any that were; it does not cover schematic parity, so it is not design acceptance. Findings are split into drc.introduced_violations (naming an item the import created) and drc.preexisting_violations; drc.import_clean is true when none was introduced, connectivity was checked and is zero, and the footprint library table was applied. If the DRC itself cannot run (kicad-cli failure or timeout), the verified import is kept, drc_status is not_run with the reason, and check_specctra_candidate can check the candidate later.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1205,6 +1205,12 @@ fn specctra_drc_evidence(
     rules: &CandidateRules,
     created: Option<&[String]>,
 ) -> serde_json::Value {
+    // With a check that reports shorts skipped, or the skipped checks not
+    // known, an imported route can short two nets with nothing reported
+    // (measured: a track joining a track of another net is reported only
+    // as tracks_crossing), so neither flag calls the route clean.
+    let short_checks_skipped = report.short_checks_skipped();
+    let shorts_checked = short_checks_skipped.as_ref().is_some_and(Vec::is_empty);
     let (introduced, preexisting, import_clean) = match created {
         Some(created) => {
             let created: std::collections::HashSet<String> =
@@ -1222,7 +1228,8 @@ fn specctra_drc_evidence(
                 .count();
             let clean = introduced == 0
                 && report.unconnected_items.as_ref().is_some_and(Vec::is_empty)
-                && rules.library_diagnostic.is_none();
+                && rules.library_diagnostic.is_none()
+                && shorts_checked;
             (
                 json!(introduced),
                 json!(report.violations.len() - introduced),
@@ -1249,8 +1256,12 @@ fn specctra_drc_evidence(
         "clean": complete && report.all().next().is_none(),
         "complete": complete,
         "routing_clean": report.violations.is_empty()
-            && report.unconnected_items.as_ref().is_some_and(Vec::is_empty),
+            && report.unconnected_items.as_ref().is_some_and(Vec::is_empty)
+            && shorts_checked,
         "routing_clean_excludes": ["schematic_parity"],
+        // The checks that report shorts this run skipped; null when not
+        // known. Either makes routing_clean and import_clean false.
+        "short_checks_skipped": short_checks_skipped,
         "introduced_violations": introduced,
         "preexisting_violations": preexisting,
         "import_clean": import_clean,
@@ -3834,7 +3845,7 @@ mod specctra_drc_evidence_tests {
             unconnected_items_diagnostic: None,
             unconnected_items_waiver: None,
             excluded: Vec::new(),
-            ignored_checks: None,
+            ignored_checks: Some(Vec::new()),
         }
     }
 
@@ -3905,6 +3916,32 @@ mod specctra_drc_evidence_tests {
             exclusion_comment: None,
             excluded_from: None,
         }]
+    }
+
+    /// With a check that reports shorts skipped, or the skipped checks not
+    /// known, neither flag calls the route clean: an imported track joining
+    /// a track of another net is reported only as `tracks_crossing`
+    /// (measured), so ignoring it hides the short. Calling it clean would be
+    /// right only if every check that reports shorts ran.
+    #[test]
+    fn routing_is_not_clean_when_a_check_that_reports_shorts_was_skipped() {
+        for skipped in [Some("tracks_crossing"), Some("clearance"), None] {
+            let mut report = checked_zero();
+            report.ignored_checks = skipped.map(|key| {
+                vec![cli::IgnoredCheck {
+                    key: key.to_string(),
+                    description: String::new(),
+                }]
+            });
+            let evidence =
+                specctra_drc_evidence(&report, &project_rules(), Some(&["x".to_string()]));
+            assert_eq!(evidence["routing_clean"], false, "{skipped:?}");
+            assert_eq!(evidence["import_clean"], false, "{skipped:?}");
+            match skipped {
+                Some(key) => assert_eq!(evidence["short_checks_skipped"], json!([key])),
+                None => assert!(evidence["short_checks_skipped"].is_null()),
+            }
+        }
     }
 
     /// Parity is always missing for an import, so `clean` is false; the

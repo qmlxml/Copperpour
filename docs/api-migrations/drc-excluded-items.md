@@ -24,9 +24,9 @@ for them (`--severity-error --severity-warning --severity-exclusions`) and repor
   unchanged and still hold only open findings, as KiCad's DRC dialog shows them.
 - `validate_for_manufacturing` also gives `excluded_unconnected_items`, the count of excluded
   unconnected items. Excluded findings do not change its verdict, except those of the checks
-  that find connections differing from the schematic (`shorting_items`, `net_conflict`,
-  `missing_footprint`, `extra_footprint`, `duplicate_footprints`), which give NEEDS REVIEW with an
-  issue naming the net tie footprint for an intended short (see `drc-ignored-checks.md`). When
+  that find connections differing from the schematic (`shorting_items`, `tracks_crossing`,
+  `net_conflict`, `missing_footprint`, `extra_footprint`, `duplicate_footprints`), which give NEEDS
+  REVIEW with an issue saying how to fix each (see `drc-ignored-checks.md`). When
   there are excluded findings, its `summary` sentence counts them and their errors, and names
   `run_drc` with a sufficient `limit` when some are not listed.
 - The DRC report file that `run_drc` or `get_drc_violations` writes to `output` is the serialised

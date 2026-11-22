@@ -14,15 +14,23 @@ cannot be read either. `unconnected_items` stays listed when a second DRC run co
 The report file written to `output` carries the list as `ignored_checks`, and leaves the key out
 when it is `null`.
 
-`validate_for_manufacturing` treats the checks that find connections differing from the schematic,
-`shorting_items`, `net_conflict`, `missing_footprint`, `extra_footprint` and `duplicate_footprints`,
-alike in every way of not blocking on them. Each of the following gives NEEDS REVIEW, with an issue
-naming the checks:
-- such a check set to "ignore";
+`validate_for_manufacturing` and `run_design_review` treat the checks that find connections
+differing from the schematic, `shorting_items`, `tracks_crossing`, `net_conflict`,
+`missing_footprint`, `extra_footprint` and `duplicate_footprints`, alike in every way of not blocking
+on them. Readiness gives NEEDS REVIEW, and the design review NEEDS ATTENTION, in each of these
+cases, with an issue naming the checks and how to fix each. The cases:
+- such a check set to "ignore", or `clearance` set to "ignore", which can be the only report of a
+  short (a track over a zone of another net, measured);
 - an open finding of one at warning severity, which is KiCad's default for `net_conflict` and which
   gave READY before;
 - an excluded finding of one, which before gave NEEDS REVIEW only for `shorting_items`.
 
 At error severity these findings give NOT READY, as before. When it is not known which checks were
-skipped, the verdict is NEEDS REVIEW. Other ignored checks do not change the verdict. Unconnected items set to "ignore" keep their own handling (a second DRC run counts
+skipped, the verdict is NEEDS REVIEW. Other ignored checks do not change the verdict.
+
+`apply_specctra_ses` and `check_specctra_candidate` give `short_checks_skipped`, the checks that
+report shorts (`shorting_items`, `tracks_crossing`, `clearance`) this run skipped, or `null` when
+the skipped checks are not known. In either case `routing_clean` and `import_clean` are false: an
+imported track joining a track of another net is reported only as `tracks_crossing`, so with that
+check skipped a route that shorts two nets would have been called clean. Unconnected items set to "ignore" keep their own handling (a second DRC run counts
 them).

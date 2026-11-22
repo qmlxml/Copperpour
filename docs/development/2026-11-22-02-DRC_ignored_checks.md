@@ -84,6 +84,8 @@ The reviewer measured on kicad-cli 10.0.8:
 - **A short is still reported with `shorting_items` ignored.** A track joining two nets gave
   `shorting_items` plus two `tracks_crossing`. With `shorting_items` ignored, it showed as a
   `clearance` error (actual 0), so leaving `tracks_crossing` out of the set hides no short.
+  (Wrong, as review 3 measured: that track also crossed a zone and a pad. A track joining a track
+  of another net is reported only as `tracks_crossing`, which is now in the set.)
 - **The report file round trip** keeps the list.
 
 Findings and fixes:
@@ -122,7 +124,7 @@ Findings and fixes:
    format.
 6. **The tests covered one of the five keys.** Fixed by the loop in item 1.
 
-Readiness at the end of this pass, for findings of the five checks:
+Readiness at the end of this pass, for findings of the five checks (six after review 3):
 
 | Finding | Verdict |
 |---|---|
@@ -171,3 +173,91 @@ project: the fallback is never reached on 10.0.8, which always writes the list.
    any entry without a string key is replaced by the fallback.
 7. **The fallback reads the project file once, after the run.** Recorded in its comment as a
    known limit; it is not reached on 10.0.8.
+
+## Review 3 (intent and liveness) and fix pass 3
+
+The reviewer measured on kicad-cli 10.0.8 with a track added to ecc83 that joins two nets. The
+measurement is saved as `scripts/measure_drc_short_reporting.py`, and its first run reproduced
+these results:
+
+| Shape of the short | Reported as | Hidden when these are ignored |
+|---|---|---|
+| A track joining a track of another net | `tracks_crossing` only | `tracks_crossing`; or `shorting_items` and `clearance` together |
+| A track over a zone of another net | `clearance` ("actual 0.0000 mm") and `tracks_crossing` | `shorting_items` and `clearance` together |
+| A track over a pad of another net | `shorting_items` | — |
+
+Decided by the author and an independent second opinion, which agreed on all four points:
+1. **`tracks_crossing` joins the circuit checks.**
+   - With only `tracks_crossing` ignored, a short was reported nowhere, and readiness gave READY.
+   - Review 1's record that leaving it out "hides no short" was measured on a track that also
+     crossed a zone and a pad. It is marked as wrong above.
+2. **An ignored `clearance` gives NEEDS REVIEW, in the ignored case only.**
+   - A clearance finding can be copper of two nets touching, which a fabricator working from
+     Gerbers, with no net information, does not check. The step's reason for leaving clearance
+     out, "tolerances the fabricator checks again", does not hold for that case.
+   - No ordinary project ignores clearance, so the verdict does not become routine.
+   - Open or excluded clearance findings are mostly real tolerances. Telling the distance-0 ones
+     apart needs KiCad's description text, so that is recorded in the backlog.
+   - `copper_edge_clearance` stays out, because the board edge is not a net. `hole_clearance`
+     stays out until it is measured, which is also recorded in the backlog.
+3. **The design review and the SES evidence follow the same rules.**
+   - The circuit issues are built in one place, `DrcReport::circuit_issues` in `cli.rs`. Readiness
+     reports them as warning issues; the design review reports them as warning findings, giving
+     NEEDS ATTENTION where it gave LOOKS GOOD. The tool described as the one to call for "is my
+     board ready?" no longer disagrees with readiness.
+   - The SES evidence gives `short_checks_skipped`. `routing_clean` and `import_clean` are false
+     when a check that reports shorts (`SHORT_CHECKS`: `shorting_items`, `tracks_crossing`,
+     `clearance`) was skipped, or when the skipped checks are not known. With `tracks_crossing`
+     ignored, an imported route that shorted two nets had been called clean.
+4. **An excluded `net_conflict` for a pin without a pad stays at NEEDS REVIEW.**
+   - The schematic promises a connection the board does not make. The finding is reported and
+     does not block, and the way out is to edit the library part.
+   - The fix text is now per check (`circuit_exit`): a pin without a pad is told to make the pins
+     and pads agree, not to use a net tie. An ignored check keeps the "set it to warning or error"
+     text, the only case where that is the way out.
+   - The per-error fix text says that waiving a circuit finding still gives NEEDS REVIEW.
+
+Other findings:
+5. **Rule A wording.**
+   - The READY test for an excluded error used a clearance error, which can be a short. It now
+     uses a text-size error, and names clearance at distance 0 as a state in which not blocking
+     would be wrong.
+   - The ignored-tolerance test defined its wrong state by membership of the set. It now states
+     the property: a check through which a short or a missing part is reported.
+6. **Readability**, measured on cm5_minima: three issues, one sentence on exclusions, seven
+   ignored checks listed. The repeated fix text is gone with the per-check texts.
+7. **Documents.** The migration notes, the tool-directory rows, the backlog and the tool
+   description give the final set and the SES change.
+
+Tests, each of which failed with its fix switched off:
+- `circuit_issues_name_checks_that_can_hide_a_short` (shared issues, ignored clearance, per-check
+  exit);
+- `an_ignored_check_that_can_hide_a_short_needs_attention` (design review, through the handler);
+- `routing_is_not_clean_when_a_check_that_reports_shorts_was_skipped` (SES evidence);
+- the readiness test for ignored checks, which now also covers `clearance`.
+
+The first control of the design review did not apply, because rustfmt had rewrapped the anchored
+line; it was redone by line number, and then failed as it should.
+
+## As shipped, against the backlog item
+
+Planned (closing condition): the response lists the checks the project ignores. Shipped:
+- `ignored_checks` in every DRC response, from kicad-cli's own list, with a project-file fallback
+  that says when the list is not known;
+- six circuit checks, plus ignored clearance, giving NEEDS REVIEW in readiness and NEEDS ATTENTION
+  in the design review wherever they do not block;
+- the SES clean flags gated on the checks that report shorts;
+- per-check fix texts;
+- a script to measure short reporting after a KiCad upgrade.
+
+Not shipped, recorded in `docs/BACKLOG.md`:
+- clearance findings at distance 0;
+- `hole_clearance`;
+- stale exclusions;
+- warning-level design-rule violations at READY.
+
+Commits:
+- `62bf99bb`: implementation;
+- `c7d299b3`: review 1;
+- `707c7d8b`: review 2;
+- this commit: review 3 and this record.
