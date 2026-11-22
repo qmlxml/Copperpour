@@ -350,8 +350,13 @@ Gate after fix pass 3 (`logs/gate-drc-excluded.summary`): 3,879 passed, 0 failed
 
 ## Later change
 
-The next step (`2026-11-22-02-DRC_ignored_checks.md`, fix pass 1) extended the shorts exception to
-excluded findings of all the checks that find connections differing from the schematic:
-`shorting_items`, `net_conflict`, `missing_footprint`, `extra_footprint` and
-`duplicate_footprints`, and in its review 3 `tracks_crossing`. This was the deliberate addition the second opinion had advised in review 3
-of this step.
+The next step (`2026-11-22-02-DRC_ignored_checks.md`) changed three things recorded here:
+- Its fix pass 1 extended the shorts exception to excluded findings of all the checks that find
+  connections differing from the schematic: `shorting_items`, `net_conflict`, `missing_footprint`,
+  `extra_footprint` and `duplicate_footprints`. Its review 3 added `tracks_crossing`. This was the
+  deliberate addition the second opinion had advised in review 3 of this step.
+- The excluded-short fix text was replaced by per-check fix texts.
+- "Other checks set to 'ignore'", listed above as not shipped, was shipped by that step. Its
+  review 3 also revised the reason given here for leaving clearance out ("tolerances the
+  fabricator checks again"): an ignored clearance check now gives NEEDS REVIEW, because a
+  clearance at distance 0 is copper of two nets touching.

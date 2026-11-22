@@ -1,14 +1,16 @@
 """Measure which DRC check reports a short, and which "ignore" settings hide it.
 
 Copperpour's readiness check gives NEEDS REVIEW when a check that can report a
-short is set to "ignore" (`CIRCUIT_CHECKS` and the ignored-check list in
-crates/copperpour-core/src/tools/manufacturing.rs). That list is right only
-while it names every check through which kicad-cli reports a short. Review 3
-of docs/development/2026-11-22-02-DRC_ignored_checks.md measured on kicad-cli
-10.0.8 that the check depends on the shape of the short:
+short is set to "ignore" (`CIRCUIT_CHECKS`, `IGNORED_CIRCUIT_CHECKS` and
+`SHORT_CHECKS` in crates/copperpour-core/src/tools/cli.rs). Those lists are
+right only while they name every check through which kicad-cli reports a
+short. Review 3 of docs/development/2026-11-22-02-DRC_ignored_checks.md
+measured on kicad-cli 10.0.8 that the check depends on the shape of the
+short; this script covers the first two shapes:
 - a track joining a track of another net: `tracks_crossing` only;
-- a track over a zone of another net: `clearance` ("actual 0.0000 mm");
-- a track over a pad of another net: `shorting_items`.
+- a track over a zone of another net: `clearance` (actual 0) and
+  `tracks_crossing`;
+- a track over a pad of another net: `shorting_items` (not built here).
 Run this after a KiCad upgrade to see whether that still holds.
 
     uv run --no-project scripts/measure_drc_short_reporting.py ECC83_DEMO_FOLDER

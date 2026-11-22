@@ -56,9 +56,10 @@ Each entry names where it was found, what is wrong, and the condition that close
   only. The SES evidence is not called clean when a check that reports shorts was skipped.
   Measured on kicad-cli 10.0.8.
 - **A clearance finding at distance 0 between two nets is a short, but is treated as a tolerance**
-  (review 3 of `docs/development/2026-11-22-02-DRC_ignored_checks.md`, measured): a track over a
-  zone of another net is reported only as `clearance`, "actual 0.0000 mm". An open clearance
-  finding at warning severity, or an excluded one, therefore gives READY. Telling these apart needs
+  (review 3 of `docs/development/2026-11-22-02-DRC_ignored_checks.md`): an open clearance finding
+  below error severity, or an excluded one, gives no circuit issue. For the measured shape, a track
+  over a zone of another net, `tracks_crossing` is reported too and gives the issue; a short
+  reported only through `clearance` has not been measured. Telling these apart needs
   KiCad's description text, since the JSON has no distance field. Closing condition: such findings
   give NEEDS REVIEW, or a recorded decision.
 - **Whether `hole_clearance` can be the only report of a short is not measured** (same review). A
@@ -86,8 +87,8 @@ Each entry names where it was found, what is wrong, and the condition that close
   measurable form. Closing condition: the response gives the number of `drc_exclusions` entries
   that matched no finding, or a recorded decision.
 - **Open warning-level design-rule violations give READY with no issue** (review 3 of the same
-  step, measured: 169 on cm5_minima). Only unconnected items at warning severity give NEEDS
-  REVIEW, so the readiness check treats warnings unevenly. Predates this step. Closing condition:
+  step, measured: 169 on cm5_minima). Only unconnected items and findings of the circuit checks
+  at warning severity give NEEDS REVIEW, so the readiness check treats warnings unevenly. Predates this step. Closing condition:
   a recorded decision on warnings, or an issue for them.
 - **`validate_for_manufacturing` cannot show READY for a board designed without a schematic**
   (step 2 review 3). Closing condition: an opt-out argument, or a decision that it is intended.

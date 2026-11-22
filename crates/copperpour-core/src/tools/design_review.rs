@@ -3214,8 +3214,9 @@ mod net_resolution_tests {
     }
 
     /// The review reports the same circuit-check issues as the readiness
-    /// check: here the project ignores `tracks_crossing`, which can be the
-    /// only report of a short, and the review gives NEEDS ATTENTION, not
+    /// check: here the project ignores `tracks_crossing`, the only report of
+    /// a track joining a track of another net (measured), and the review
+    /// gives NEEDS ATTENTION, not
     /// LOOKS GOOD. LOOKS GOOD would be right only if every check that can
     /// report a short ran, as in the second case.
     #[cfg(unix)]
@@ -3230,6 +3231,10 @@ mod net_resolution_tests {
         )
         .unwrap();
         std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        // This fixture's review is INCOMPLETE for reasons unrelated to DRC,
+        // so the verdict itself cannot show the change; the warning count,
+        // which gives NEEDS ATTENTION on a complete review, is asserted.
+        let mut warnings = Vec::new();
         for (ignored, attention) in [("tracks_crossing", true), ("missing_courtyard", false)] {
             let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
                 dir.path(),
@@ -3256,7 +3261,9 @@ mod net_resolution_tests {
                 attention,
                 "{ignored}: {review}"
             );
+            warnings.push(body["design_review"]["warnings"].as_u64().unwrap());
         }
+        assert_eq!(warnings[0], warnings[1] + 1, "{warnings:?}");
     }
 
     /// The same sheet through `run_design_review`: a multi-unit part no longer

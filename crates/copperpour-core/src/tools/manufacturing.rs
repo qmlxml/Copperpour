@@ -88,14 +88,15 @@ pub fn tools() -> Vec<ToolDef> {
              unconnected items are present that DRC does not count as errors: at warning \
              severity, or waived by the project's \"ignore\" setting, in which case they \
              are counted by a second DRC run. Findings excluded in KiCad's DRC dialog do not \
-             change the verdict; the summary counts them and their errors, and \
+             change the verdict, except those of the checks named below; the summary counts them and their errors, and \
              drc.excluded_items lists them. drc.ignored_checks names the checks DRC skipped \
              because their severity is \"ignore\". For the checks that find connections \
              differing from the schematic (shorts, tracks of two nets crossing, net conflicts, \
              missing, extra or duplicate footprints), errors give NOT READY, and a finding at \
-             warning, an excluded finding or the check set to ignore gives NEEDS REVIEW; the \
-             clearance check set to ignore gives NEEDS REVIEW too, since it can be the only \
-             report of a short.",
+             warning, an excluded finding or the check set to ignore gives NEEDS REVIEW. The \
+             clearance check set to ignore gives NEEDS REVIEW too, since a clearance at \
+             distance 0 is copper of two nets touching, and so does not knowing which checks \
+             were skipped.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3243,7 +3244,7 @@ mod readiness_evidence_tests {
         assert_eq!(body["drc"]["excluded_items"]["shown"], 20);
     }
 
-    /// An excluded short gives NEEDS REVIEW: one of the five circuit checks
+    /// An excluded short gives NEEDS REVIEW: one of the six circuit checks
     /// where an exclusion changes the verdict, because a short builds a
     /// different circuit and no fabricator checks it. READY would be right only for a
     /// short made with a net tie, which DRC does not report.
@@ -3284,8 +3285,8 @@ mod readiness_evidence_tests {
             "{body}"
         );
 
-        // An ignored clearance check can hide a short (a track over a zone
-        // of another net is reported only as clearance, measured).
+        // An ignored clearance check: a clearance at distance 0 is copper of
+        // two nets touching, which a fabricator does not check.
         let body = readiness_with_report(&report(r#"{"key":"clearance","description":"c"}"#)).await;
         assert_eq!(body["verdict"], "NEEDS REVIEW", "{body}");
 

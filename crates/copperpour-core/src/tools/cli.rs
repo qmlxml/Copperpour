@@ -235,8 +235,9 @@ pub struct ReportPos {
 /// DRC checks whose findings mean the board builds a different circuit from
 /// the schematic, which no fabricator checks: copper of two nets joined, or
 /// parts and pins that differ from the schematic. Their findings give NEEDS
-/// REVIEW in the readiness check and the design review wherever they do not
-/// block: open at warning, excluded, or with the check set to "ignore"
+/// REVIEW in the readiness check, and NEEDS ATTENTION in the design review,
+/// wherever they do not block: open below error, excluded, or with the check
+/// set to "ignore"
 /// (decided 2026-11-22 by the author and an independent second opinion in
 /// agreement). Which check reports a short depends on its shape, measured on
 /// kicad-cli 10.0.8 (`scripts/measure_drc_short_reporting.py`): a track over a
@@ -254,9 +255,12 @@ pub const CIRCUIT_CHECKS: [&str; 6] = [
 ];
 
 /// Checks that give NEEDS REVIEW only when set to "ignore": a `clearance`
-/// finding can be copper of two nets touching (a track over a zone of
-/// another net is reported only as `clearance`, "actual 0.0000 mm"), which a
-/// fabricator working from Gerbers cannot see, but most clearance findings
+/// finding at distance 0 is copper of two nets touching, which a fabricator
+/// working from Gerbers cannot see (measured on kicad-cli 10.0.8: a track
+/// over a zone of another net is reported as `clearance`, actual 0, and
+/// `tracks_crossing`, and both disappear when `shorting_items` and
+/// `clearance` are ignored together). A short reported only through
+/// `clearance` has not been measured. Most clearance findings
 /// are tolerances, so an open or excluded one is not treated as a circuit
 /// finding (telling them apart would need KiCad's description text;
 /// docs/BACKLOG.md). Not here: `copper_edge_clearance` (the board edge is not
@@ -304,7 +308,7 @@ fn circuit_fix(rules: &std::collections::BTreeSet<&str>, before: &str) -> String
 
 impl DrcReport {
     /// The issues, as (issue, fix) texts, for findings of [`CIRCUIT_CHECKS`]
-    /// that do not block: open at warning, excluded, the check set to
+    /// that do not block: open below error, excluded, the check set to
     /// "ignore" (also [`IGNORED_CIRCUIT_CHECKS`]), or skipped checks not
     /// known. Readiness and the design review both report them, as warnings,
     /// so the two tools agree.
@@ -503,7 +507,8 @@ pub struct DrcReport {
     /// run counted those items. Repeated keys are listed once; a list with an
     /// entry that has no string `key` is replaced by the fallback.
     /// When the report has no list, the runner fills it from the project
-    /// file; `None` when that cannot be read either.
+    /// file; `None` when that file cannot be read or parsed, has a non-string
+    /// severity, or gives more than 200 entries (`project_ignored_checks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_checks: Option<Vec<IgnoredCheck>>,
 }
@@ -1977,8 +1982,9 @@ wait
     }
 
     /// The circuit issues readiness and the design review share: an ignored
-    /// `tracks_crossing` or `clearance` (each can be the only report of a
-    /// short, measured) is named; an ignored tolerance check is not. Leaving
+    /// `tracks_crossing` (the only report of a track joining a track of
+    /// another net, measured) or `clearance` (a clearance at distance 0 is a
+    /// short) is named; an ignored tolerance check is not. Leaving
     /// `missing_courtyard` out is right because a missing courtyard does not
     /// change which copper is joined; it would be wrong for a check that
     /// reports copper of two nets touching.
