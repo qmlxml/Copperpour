@@ -74,3 +74,58 @@ Left out of the set:
 
 The issue gives no count of findings: the private copy used for unconnected items has no
 schematic, so counting the parity findings would need a copy of the whole project.
+
+## Review 1 (implementation) and fix pass 1
+
+The reviewer measured on kicad-cli 10.0.8:
+- **The keys are right.** With all 58 severities set to "ignore", `ignored_checks` listed 58 keys,
+  including the five in `CIRCUIT_CHECKS`.
+- **A short is still reported with `shorting_items` ignored.** A track joining two nets gave
+  `shorting_items` plus two `tracks_crossing`. With `shorting_items` ignored, it showed as a
+  `clearance` error (actual 0), so leaving `tracks_crossing` out of the set hides no short.
+- **The report file round trip** keeps the list.
+
+Findings and fixes:
+1. **A real net conflict at warning severity gave READY, while ignoring the check gave NEEDS
+   REVIEW.**
+   - KiCad's default severity for `net_conflict` is "warning" (measured), and readiness raised
+     issues only for errors. So ignoring the check ranked stricter than having a real conflict.
+     The new fix text, "set each to warning or error", could lead to READY over a conflict.
+   - An excluded `net_conflict` or `missing_footprint` raised no issue either, because the
+     preceding step had kept its exclusion exception to `shorting_items`. Its second opinion had
+     advised adding further checks deliberately.
+   - Fixed by applying the criterion this step decided to every way of not blocking on these
+     findings. Each gives NEEDS REVIEW with an issue counting the findings by rule:
+     - a finding at warning severity;
+     - an excluded finding (this replaces the shorts-only issue);
+     - the check set to "ignore".
+   - Errors still give NOT READY. The fix text says "error", and names the net tie footprint for
+     an intended short.
+   - Test: `every_circuit_finding_that_does_not_block_needs_review` loops over every entry of
+     `CIRCUIT_CHECKS`, both at warning and excluded, so a misspelt key fails it (review 1 item 6).
+     It failed with the warning-severity issue removed.
+2. **A report without `ignored_checks` gave READY, even for a project that ignores shorts.**
+   - Fixed: the runner fills the list from the project file's "ignore" settings
+     (`cli::project_ignored_checks`). No project file gives an empty list, since KiCad's defaults
+     ignore only two checks, neither of which changes the circuit.
+   - When the file cannot be read, the list stays `None`, and readiness gives NEEDS REVIEW saying
+     the skipped checks are not known.
+   - Test: `unknown_ignored_checks_need_review`, with an unreadable and with a readable project
+     file. It failed with the fallback removed.
+3. **`ignored_checks` still names `unconnected_items` after a second run counted them.**
+   - This is the first run's list, which is the project's real setting, and it is kept.
+   - The field comment, the response comments and the migration note now say so.
+4. **New comments had been inserted between an existing comment and its field.** Moved.
+5. **Malformed entries are dropped.** The field comment says so; the list is kicad-cli's own
+   format.
+6. **The tests covered one of the five keys.** Fixed by the loop in item 1.
+
+Readiness at the end of this pass, for findings of the five checks:
+
+| Finding | Verdict |
+|---|---|
+| Open, at error | NOT READY |
+| Open, at warning | NEEDS REVIEW |
+| Excluded | NEEDS REVIEW |
+| Check set to "ignore" | NEEDS REVIEW |
+| Skipped checks not known | NEEDS REVIEW |

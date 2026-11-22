@@ -1152,10 +1152,10 @@ async fn handle_get_drc_violations(
         // Present when the project waives unconnected items: the count
         // comes from a second run with the check at "error".
         "unconnected_items_waiver": report.unconnected_items_waiver,
+        // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
+        "ignored_checks": report.ignored_checks,
         // Findings the project's DRC exclusions waive, with the user's comment:
         // shown so a waiver is not hidden, and not counted above.
-        // The checks kicad-cli skipped ("ignore"): no zero in them was checked.
-        "ignored_checks": report.ignored_checks,
         "excluded_items": report.excluded_summary(50, args["output"].as_str()),
         "filtered_count": filtered.len(),
         "severity_filter": severity_filter,

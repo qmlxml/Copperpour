@@ -320,8 +320,11 @@ pub struct DrcReport {
     /// The checks kicad-cli skipped because their severity is "ignore", as
     /// its report lists them (`ignored_checks`, measured on 10.0.8). It names
     /// the checks the project sets to "ignore" and those KiCad ignores by
-    /// default, so a zero in a skipped check is not read as checked.
-    /// `None` when the report has no such key.
+    /// default, so a zero in a skipped check is not read as checked. It is
+    /// the first run's list: `unconnected_items` stays in it when a second
+    /// run counted those items. Entries without a string `key` are dropped.
+    /// When the report has no list, the runner fills it from the project
+    /// file; `None` when that cannot be read either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_checks: Option<Vec<IgnoredCheck>>,
 }
@@ -2271,6 +2274,12 @@ async fn run_drc_with(
     let before = unconnected_severity(&project_file).await;
     let (mut report, kicad_output) = run_drc_once(cli, pcb, refill_zones, on_private_copy).await?;
     let after = unconnected_severity(&project_file).await;
+    // kicad-cli 10.0.8 lists the checks it skipped; a report without that
+    // list falls back to the project file's "ignore" settings, so that a
+    // missing list is not read as "nothing skipped".
+    if report.ignored_checks.is_none() {
+        report.ignored_checks = project_ignored_checks(&project_file).await;
+    }
     apply_parity_evidence(&mut report, &kicad_output, pcb);
     // An empty list from a check the project switched off is not a routed
     // board (step 2b review 3; the SES import had this, plain DRC did not).
@@ -2617,6 +2626,37 @@ async fn unconnected_severity(project_file: &Path) -> UnconnectedSeverity {
                 }
             }
         },
+    }
+}
+
+/// The checks `project_file` sets to "ignore", for a kicad-cli report that
+/// does not list the checks it skipped. No project file gives an empty list:
+/// kicad-cli then uses KiCad's defaults, which ignore only
+/// `track_not_centered_on_via` and `tuning_profile_track_geometries`
+/// (measured on 10.0.8), neither of which changes the circuit. `None` when
+/// the file cannot be read or parsed, so the caller can say the list is
+/// unknown.
+async fn project_ignored_checks(project_file: &Path) -> Option<Vec<IgnoredCheck>> {
+    match read_regular_file(project_file, MAX_SETTINGS_FILE_BYTES).await {
+        Ok(None) => Some(Vec::new()),
+        Err(_) => None,
+        Ok(Some(bytes)) => {
+            let project = parse_project_json(&bytes).ok()?;
+            let severities = project["board"]["design_settings"]["rule_severities"].as_object();
+            Some(
+                severities
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, severity)| severity.as_str() == Some("ignore"))
+                    .map(|(key, _)| IgnoredCheck {
+                        key: key.clone(),
+                        description: "set to \"ignore\" in the project file (kicad-cli's report \
+                                      did not list the checks it skipped)"
+                            .to_string(),
+                    })
+                    .collect(),
+            )
+        }
     }
 }
 

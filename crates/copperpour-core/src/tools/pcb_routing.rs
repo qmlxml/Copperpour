@@ -1268,10 +1268,10 @@ fn specctra_drc_evidence(
         // Present when the project waives unconnected items: the count comes
         // from a second run with the check at "error".
         "unconnected_items_waiver": report.unconnected_items_waiver,
+        // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
+        "ignored_checks": report.ignored_checks,
         // Findings the project's DRC exclusions waive, with the user's
         // comment; not counted in the totals below.
-        // The checks kicad-cli skipped ("ignore"): no zero in them was checked.
-        "ignored_checks": report.ignored_checks,
         "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
         "violations": report.violations.len(),
         "unconnected_items": report.unconnected_items.as_ref().map(Vec::len),

@@ -88,11 +88,12 @@ pub fn tools() -> Vec<ToolDef> {
              unconnected items are present that DRC does not count as errors: at warning \
              severity, or waived by the project's \"ignore\" setting, in which case they \
              are counted by a second DRC run. Findings excluded in KiCad's DRC dialog do not \
-             change the verdict, except shorts (NEEDS REVIEW); the summary counts them and \
-             their errors, and drc.excluded_items lists them. drc.ignored_checks names the \
-             checks DRC skipped because their severity is \"ignore\"; one that finds \
-             connections differing from the schematic (shorts, net conflicts, missing, extra \
-             or duplicate footprints) gives NEEDS REVIEW.",
+             change the verdict; the summary counts them and their errors, and \
+             drc.excluded_items lists them. drc.ignored_checks names the checks DRC skipped \
+             because their severity is \"ignore\". For the checks that find connections \
+             differing from the schematic (shorts, net conflicts, missing, extra or duplicate \
+             footprints), errors give NOT READY, and a finding at warning, an excluded \
+             finding or the check set to ignore gives NEEDS REVIEW.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1604,62 +1605,97 @@ async fn handle_validate_for_manufacturing(
                     "fix": fix
                 }));
             }
-            // One exception to "excluded findings do not change the
-            // verdict": an excluded short. A short means the board builds a
+            // Findings of the checks that find connections differing from
+            // the schematic (`CIRCUIT_CHECKS`): a board that builds a
             // different circuit from the schematic READY is measured against,
-            // and no fabricator checks net identity, whereas clearances,
-            // drills, courtyards and silkscreen are tolerances the designer
-            // may judge per item and the fabricator checks again. Reviewed,
-            // so NEEDS REVIEW, not NOT READY; KiCad's net tie footprint is the
-            // way to make an intended short (decided 2026-11-22 by the author
-            // and an independent second opinion in agreement).
-            let excluded_shorts = report
+            // which no fabricator checks. At "error" they are issues above
+            // (NOT READY). Every other way of not blocking on them gives NEEDS
+            // REVIEW: open at "warning" (KiCad's default for net_conflict),
+            // excluded one by one, or the check set to "ignore". Without the
+            // first, ignoring a check would rank stricter than having a real
+            // conflict at warning. Other checks are tolerances or library
+            // checks the fabricator checks again or that do not change the
+            // circuit: shown only (decided 2026-11-22 by the author and an
+            // independent second opinion in agreement).
+            let mut circuit_issue = |issue: String, fix: &str| {
+                issues.push(json!({ "severity": "warning", "issue": issue, "fix": fix }));
+            };
+            let set_to_error = "Set each of these checks to error in Board Setup > Design Rules > \
+                                Violation Severity and re-run DRC; they find connections that \
+                                differ from the schematic, which a fabricator does not check. \
+                                Make an intended short with a net tie footprint, which DRC accepts";
+            let counts = |findings: Vec<&cli::DrcViolation>| {
+                let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
+                for v in findings {
+                    *by_rule.entry(v.rule.as_str()).or_insert(0) += 1;
+                }
+                by_rule
+                    .iter()
+                    .map(|(rule, n)| format!("{n} {rule}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let open_warnings: Vec<_> = report
+                .all()
+                .filter(|v| v.severity != "error" && CIRCUIT_CHECKS.contains(&v.rule.as_str()))
+                .collect();
+            if !open_warnings.is_empty() {
+                circuit_issue(
+                    format!(
+                        "DRC finding(s) at warning severity that mean connections differ from \
+                         the schematic: {}",
+                        counts(open_warnings)
+                    ),
+                    set_to_error,
+                );
+            }
+            let excluded: Vec<_> = report
                 .excluded
                 .iter()
-                .filter(|v| v.rule == "shorting_items")
-                .count();
-            if excluded_shorts > 0 {
-                issues.push(json!({
-                    "severity": "warning",
-                    "issue": format!(
-                        "{excluded_shorts} short(s) between nets, which the project's DRC \
-                         exclusions waive"
-                    ),
-                    "fix": "Confirm each short is intended. Make an intended short with a net \
-                            tie footprint (its net-tie pad groups), which DRC accepts, and remove \
-                            the exclusion; excluded_items in the DRC summary counts the shorts and lists them \
-                            up to its limit, and run_drc lists all"
-                }));
-            }
-            // A check set to "ignore" by the same criterion as an excluded
-            // short: one whose findings would mean the board builds a
-            // different circuit from the schematic, which no fabricator
-            // checks. Without this, an ignored short check would give READY
-            // where an excluded short gives NEEDS REVIEW, ranking the
-            // project-wide waiver below the per-finding one. Other ignored
-            // checks are tolerances or library checks: shown in the DRC
-            // summary, no issue (decided 2026-11-22 by the author and an
-            // independent second opinion in agreement). The count of
-            // findings is not known: the private copy has no schematic.
-            let ignored_circuit_checks: Vec<&str> = report
-                .ignored_checks
-                .iter()
-                .flatten()
-                .map(|check| check.key.as_str())
-                .filter(|key| CIRCUIT_CHECKS.contains(key))
+                .filter(|v| CIRCUIT_CHECKS.contains(&v.rule.as_str()))
                 .collect();
-            if !ignored_circuit_checks.is_empty() {
-                issues.push(json!({
-                    "severity": "warning",
-                    "issue": format!(
-                        "DRC check(s) set to \"ignore\" in the project: {}; their findings, if \
-                         any, are not reported",
-                        ignored_circuit_checks.join(", ")
+            if !excluded.is_empty() {
+                circuit_issue(
+                    format!(
+                        "DRC finding(s) that mean connections differ from the schematic, which \
+                         the project's DRC exclusions waive: {}",
+                        counts(excluded)
                     ),
-                    "fix": "Set each to warning or error in Board Setup > Design Rules > \
-                            Violation Severity and re-run; these checks find connections that \
-                            differ from the schematic, which a fabricator does not check"
-                }));
+                    "Confirm each is intended. Make an intended short with a net tie footprint, \
+                     which DRC accepts, and remove the exclusion; excluded_items in the DRC \
+                     summary counts them and lists them up to its limit, and run_drc lists all",
+                );
+            }
+            match &report.ignored_checks {
+                Some(checks) => {
+                    let ignored: Vec<&str> = checks
+                        .iter()
+                        .map(|check| check.key.as_str())
+                        .filter(|key| CIRCUIT_CHECKS.contains(key))
+                        .collect();
+                    if !ignored.is_empty() {
+                        // The count of findings is not known: the private
+                        // copy used for unconnected items has no schematic.
+                        circuit_issue(
+                            format!(
+                                "DRC check(s) set to \"ignore\" in the project: {}; their \
+                                 findings, if any, are not reported",
+                                ignored.join(", ")
+                            ),
+                            set_to_error,
+                        );
+                    }
+                }
+                // Neither kicad-cli's report nor the project file said which
+                // checks were skipped, so an ignored short check cannot be
+                // ruled out; reported, not read as none.
+                None => circuit_issue(
+                    "It is not known which DRC checks were skipped: kicad-cli's report did not \
+                     list them, and the project file could not be read"
+                        .to_string(),
+                    "Check Board Setup > Design Rules > Violation Severity for checks set to \
+                     ignore, and make the project file readable",
+                ),
             }
             for missing in report.missing_categories() {
                 let (issue, fix) = missing_drc_category_issue(missing, report);
@@ -1677,7 +1713,7 @@ async fn handle_validate_for_manufacturing(
                 // The note a READY verdict carries when the project waives
                 // unconnected items and the second run found none.
                 "unconnected_items_waiver": report.unconnected_items_waiver,
-                // The checks kicad-cli skipped ("ignore"): no zero in them was checked.
+                // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
                 "ignored_checks": report.ignored_checks,
                 // Findings the project's DRC exclusions waive. An exclusion
                 // is KiCad's per-finding record of a decision (keyed by the
@@ -3228,10 +3264,14 @@ mod readiness_evidence_tests {
     }
 
     async fn readiness_with_report(report: &str) -> serde_json::Value {
+        readiness_with_report_and_project(report, "{}").await
+    }
+
+    async fn readiness_with_report_and_project(report: &str, project: &str) -> serde_json::Value {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("board.kicad_pcb");
         std::fs::write(&board, CLEAN_LOOKING_BOARD).unwrap();
-        std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+        std::fs::write(board.with_extension("kicad_pro"), project).unwrap();
         std::fs::write(dir.path().join("board.kicad_sch"), "(kicad_sch)").unwrap();
         let cli = crate::tools::cli::test_support::severity_aware_drc_cli(
             dir.path(),
@@ -3316,6 +3356,53 @@ mod readiness_evidence_tests {
                 .await;
         assert_eq!(body["verdict"], "READY", "{body}");
         assert_eq!(body["drc"]["ignored_checks"][0]["key"], "missing_courtyard");
+    }
+
+    /// Every finding of a circuit check that does not block gives NEEDS
+    /// REVIEW: open at warning, or excluded. Not blocking is right because a
+    /// warning or an exclusion is the designer's decision; READY would be
+    /// wrong, which is what an open net conflict at warning gave before.
+    /// The loop covers every entry of `CIRCUIT_CHECKS`, so a misspelt key
+    /// fails here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_circuit_finding_that_does_not_block_needs_review() {
+        for rule in CIRCUIT_CHECKS {
+            for extra in ["", r#","excluded":true"#] {
+                let body = readiness_with_report(&format!(
+                    r#"{{"violations":[],"unconnected_items":[],"schematic_parity":[{{"type":"{rule}","severity":"warning","description":"d","items":[]{extra}}}],"ignored_checks":[]}}"#
+                ))
+                .await;
+                assert_eq!(body["verdict"], "NEEDS REVIEW", "{rule} {extra}: {body}");
+                assert!(body["issues"].to_string().contains(rule), "{body}");
+            }
+        }
+    }
+
+    /// Without a list of skipped checks from kicad-cli or the project file,
+    /// an ignored short check cannot be ruled out: NEEDS REVIEW, not READY.
+    /// READY would be right only with a list that is known to be empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unknown_ignored_checks_need_review() {
+        let body = readiness_with_report_and_project(
+            r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#,
+            "not a project file",
+        )
+        .await;
+        assert_eq!(body["verdict"], "NEEDS REVIEW", "{body}");
+        assert!(body["issues"].to_string().contains("not known"), "{body}");
+        // With a readable project file, its "ignore" settings stand in.
+        let body = readiness_with_report_and_project(
+            r#"{"violations":[],"unconnected_items":[],"schematic_parity":[]}"#,
+            r#"{"board":{"design_settings":{"rule_severities":{"shorting_items":"ignore"}}}}"#,
+        )
+        .await;
+        assert_eq!(body["verdict"], "NEEDS REVIEW", "{body}");
+        assert!(
+            body["issues"].to_string().contains("shorting_items"),
+            "{body}"
+        );
     }
 
     /// A board that passes every check this tool performs itself.

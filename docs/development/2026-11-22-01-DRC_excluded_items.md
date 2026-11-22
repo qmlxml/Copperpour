@@ -347,3 +347,11 @@ Corrected:
 
 Gate after fix pass 3 (`logs/gate-drc-excluded.summary`): 3,879 passed, 0 failed, 121 ignored,
 `home-untouched` PASS.
+
+## Later change
+
+The next step (`2026-11-22-02-DRC_ignored_checks.md`, fix pass 1) extended the shorts exception to
+excluded findings of all five checks that find connections differing from the schematic:
+`shorting_items`, `net_conflict`, `missing_footprint`, `extra_footprint` and
+`duplicate_footprints`. This was the deliberate addition the second opinion had advised in review 3
+of this step.

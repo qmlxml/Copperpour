@@ -1324,7 +1324,7 @@ async fn handle_run_design_review(
                     // Where waived unconnected items come from: a second run
                     // with the check the project ignores set to "error".
                     "unconnected_items_waiver": report.unconnected_items_waiver,
-                    // The checks kicad-cli skipped ("ignore"): no zero in them was checked.
+                    // The checks kicad-cli skipped ("ignore"); `unconnected_items` stays listed when a second run counted them.
                     "ignored_checks": report.ignored_checks,
                     // Findings the project's DRC exclusions waive.
                     "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
