@@ -47,12 +47,12 @@ Each entry names where it was found, what is wrong, and the condition that close
   author closed this entry on that reduced condition, with exclusions moved to the next entry
   (and later given their own entry, fixed 2026-11-22, below); the
   closing condition had asked for live tests at "warning" and with exclusions as well.
-- **Other DRC checks set to "ignore" give zeros that look checked** (review 1 of
-  `docs/development/2026-11-21-05-DRC_ignored_unconnected_check.md`, measured on kicad-cli 10.0.8):
-  with every parity check set to "ignore", `schematic_parity` reads 0 for a board whose schematic
-  exists (6 before); with `lib_footprint_issues` ignored, violations drop from 17 to 2. Nothing in
-  the response says so. Closing condition: the response lists the checks the project ignores, or a
-  recorded decision.
+- **~~Other DRC checks set to "ignore" give zeros that look checked.~~ Fixed 2026-11-22**
+  (`docs/development/2026-11-22-02-DRC_ignored_checks.md`): every DRC response names the checks
+  kicad-cli skipped, from its report's `ignored_checks`, in `ignored_checks`. In the readiness
+  check, an ignored check that finds connections differing from the schematic (`shorting_items`,
+  `net_conflict`, `missing_footprint`, `extra_footprint`, `duplicate_footprints`) gives NEEDS
+  REVIEW; others are shown only. Measured on kicad-cli 10.0.8.
 - **~~Excluded DRC items vanish from every report.~~ Fixed 2026-11-22**
   (`docs/development/2026-11-22-01-DRC_excluded_items.md`): DRC asks kicad-cli for excluded
   findings (`--severity-exclusions`), keeps them out of the open counts, and reports them in
@@ -65,8 +65,8 @@ Each entry names where it was found, what is wrong, and the condition that close
   `"exclusion"`. A kicad-cli that accepted the flag and reported nothing for it would give an
   empty list that looks checked. `scripts/measure_drc_exclusion_flags.py` checks this by hand after
   an upgrade. Closing condition: the parser reports the exclusions as unchecked when the key lacks
-  `"exclusion"`, or a recorded decision. The same report's `ignored_checks` key may close the entry
-  on other ignored checks above (measured present in review 1; 7 entries on cm5_minima in review 3).
+  `"exclusion"`, or a recorded decision. The same report's `ignored_checks` key closed the entry on
+  other ignored checks above.
 - **A DRC exclusion that matches no finding is reported nowhere** (review 3 of
   `docs/development/2026-11-22-01-DRC_excluded_items.md`, measured on kicad-cli 10.0.8): kicad-cli
   says nothing about a stale key and leaves the project file as it is. Low: the outcome is safe,

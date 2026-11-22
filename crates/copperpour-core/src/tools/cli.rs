@@ -317,6 +317,21 @@ pub struct DrcReport {
     /// open findings. A waiver is shown, not hidden (2026-11-22).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<DrcViolation>,
+    /// The checks kicad-cli skipped because their severity is "ignore", as
+    /// its report lists them (`ignored_checks`, measured on 10.0.8). It names
+    /// the checks the project sets to "ignore" and those KiCad ignores by
+    /// default, so a zero in a skipped check is not read as checked.
+    /// `None` when the report has no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_checks: Option<Vec<IgnoredCheck>>,
+}
+
+/// One DRC check kicad-cli skipped: its key (the name in Board Setup's
+/// severity table and in a violation's `rule`) and KiCad's description.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IgnoredCheck {
+    pub key: String,
+    pub description: String,
 }
 
 impl DrcReport {
@@ -1779,6 +1794,30 @@ wait
         assert!(report.unconnected_items_diagnostic.is_none());
     }
 
+    /// kicad-cli's list of skipped checks is kept, so a zero in one of them
+    /// is reported as not checked rather than read as clean.
+    #[test]
+    fn ignored_checks_are_kept_from_the_report() {
+        let raw = serde_json::json!({
+            "violations": [],
+            "ignored_checks": [
+                {"key": "missing_courtyard", "description": "Footprint has no courtyard defined"},
+                {"key": "net_conflict", "description": "Net conflict"}
+            ]
+        });
+        let report = parse_drc_report(&raw).unwrap();
+        let keys: Vec<_> = report
+            .ignored_checks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|check| check.key.as_str())
+            .collect();
+        assert_eq!(keys, ["missing_courtyard", "net_conflict"]);
+        let without = parse_drc_report(&serde_json::json!({"violations": []})).unwrap();
+        assert!(without.ignored_checks.is_none());
+    }
+
     /// Excluded findings come marked `"excluded": true` with the user's
     /// comment (kicad-cli 10.0.8 with `--severity-exclusions`); they are kept
     /// out of every other list, so those counts are the open findings, and
@@ -2833,6 +2872,19 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
         unconnected_items_diagnostic: None,
         unconnected_items_waiver: None,
         excluded,
+        ignored_checks: raw.get("ignored_checks").and_then(|checks| {
+            checks.as_array().map(|checks| {
+                checks
+                    .iter()
+                    .filter_map(|check| {
+                        Some(IgnoredCheck {
+                            key: check["key"].as_str()?.to_string(),
+                            description: check["description"].as_str().unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+        }),
     })
 }
 
@@ -4445,6 +4497,13 @@ mod drc_parse_tests {
             .excluded
             .iter()
             .all(|item| item.exclusion_comment.as_deref() == Some("intended")));
+        // kicad-cli's list of skipped checks is read: KiCad 10.0.8 ignores
+        // `track_not_centered_on_via` by default.
+        assert!(excluded
+            .ignored_checks
+            .iter()
+            .flatten()
+            .any(|check| check.key == "track_not_centered_on_via"));
         // Excluded findings get the same ownership pass as open ones.
         assert!(excluded
             .excluded

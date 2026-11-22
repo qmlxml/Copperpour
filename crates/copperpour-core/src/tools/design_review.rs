@@ -1324,6 +1324,8 @@ async fn handle_run_design_review(
                     // Where waived unconnected items come from: a second run
                     // with the check the project ignores set to "error".
                     "unconnected_items_waiver": report.unconnected_items_waiver,
+                    // The checks kicad-cli skipped ("ignore"): no zero in them was checked.
+                    "ignored_checks": report.ignored_checks,
                     // Findings the project's DRC exclusions waive.
                     "excluded_items": report.excluded_summary(cli::EXCLUDED_ITEMS_IN_SUMMARIES, None),
                 }));
@@ -3293,6 +3295,7 @@ mod missing_drc_category_tests {
             unconnected_items_diagnostic: unconnected.map(str::to_string),
             unconnected_items_waiver: None,
             excluded: Vec::new(),
+            ignored_checks: None,
         }
     }
 
